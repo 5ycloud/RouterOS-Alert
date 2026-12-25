@@ -1,0 +1,25 @@
+{
+  "_说明": "公版后台可调参数单一配置源（仅 root 可修改）。与 config.json（设备/端口/告警确认）、branding.json（品牌展示）、data_cleanup_config.json（清理周期）分工明确，禁止双写。",
+  "top_n": 10,
+  "sev_names": {
+    "0": "emergency",
+    "1": "alert",
+    "2": "critical",
+    "3": "error",
+    "4": "warning",
+    "5": "notice",
+    "6": "info",
+    "7": "debug"
+  },
+  "keywords": [
+    ["登录失败", "login failure", 3],
+    ["未知DHCP服务器", "unknown dhcp server", 3],
+    ["链路中断", "link down", 2],
+    ["接口断开", "disconnected", 2],
+    ["丢弃报文", "dropped", 1]
+  ],
+  "session_hours": 6,
+  "idle_minutes": 5,
+  "reports_dir": "",
+  "report_prefix": ""
+}

@@ -1,0 +1,3 @@
+# Public Edition runtime dependencies (Python 3.8+)
+# Required for report PNG generation; missing Pillow silently skips PNG output.
+Pillow>=9.0.0

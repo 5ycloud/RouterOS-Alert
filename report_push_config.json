@@ -1,0 +1,32 @@
+{
+  "_说明": "推送通道配置。留空=跳过该通道，不会发送。服务器直连微信/企业微信官方接口，不依赖 WorkBuddy。填写后先用 --dry-run 之外的测试确认，再启用定时任务。",
+  "wecom_bot": {
+    "_说明": "推荐。企业微信群机器人 Webhook：群设置→群机器人→添加→复制 Webhook 地址。支持文字摘要+PNG图片，无需公网。",
+    "webhook": "",
+    "send_image": true,
+    "text_limit": 3800
+  },
+  "wecom_app": {
+    "_说明": "可选。企业微信自建应用：需 corp_id、secret、agent_id、user_id（成员UserID，多个用 | 分隔/@all）。图片需要公网URL，本版仅文字。",
+    "corp_id": "",
+    "secret": "",
+    "agent_id": "",
+    "user_id": ""
+  },
+  "wxpusher": {
+    "_说明": "可选。个人微信（WxPusher 公众号推送）：需 token 与 uid，仅文字摘要。",
+    "token": "",
+    "uid": ""
+  },
+  "serverchan": {
+    "_说明": "可选。个人微信（Server酱）：只需 sendkey，仅文字摘要。",
+    "sendkey": ""
+  },
+  "schedule": {
+    "_说明": "FUNC-35：后台推送计划，与现有三个 09:00 计划任务自洽；保存仅持久化本文件，不自动改写 Windows 计划任务。",
+    "time": "09:00",
+    "daily": true,
+    "weekly": true,
+    "monthly": true
+  }
+}

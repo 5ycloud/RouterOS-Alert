@@ -1,0 +1,23 @@
+# ===== 数据库（真实业务数据与账号，永不入库）=====
+*.db
+
+# ===== 运行时缓存与本地增强库 =====
+__pycache__/
+*.pyc
+iploc_cache.json
+iploc_enhance.json
+.pwd_seed_v2
+
+# ===== 历史备份（Git 自身即版本回退机制）=====
+backups/
+*.bak_*
+
+# ===== 打包产物（由 一键打包.bat 现场生成）=====
+dist/
+
+# ===== 报告输出与运行日志 =====
+reports/
+*_运行日志.txt
+module_state.json
+backup_state.json
+

@@ -1,0 +1,20 @@
+{
+  "_说明": "数据清理保留期配置。天数=保留最近N天，更早的数据删除。修改后无需重启，定时任务每次运行都会读取本文件。",
+  "keep_days": {
+    "logs": 90,
+    "alerts": 365,
+    "port_access": 365,
+    "import_seen": 90
+  },
+  "reports_keep_days": 90,
+  "vacuum": true,
+  "_口径说明": {
+    "logs": "全量 syslog，空间大头，90天足够追溯；删除后 VACUUM 回收磁盘",
+    "alerts": "告警记录，保留365天以支撑历史报表与追溯",
+    "port_access": "重点端口访问，报告数据源，保留365天",
+    "import_seen": "导入去重标记，90天",
+    "reports_keep_days": "reports目录的HTML/PNG/JSON，保留90天",
+    "vacuum": "清理后回收磁盘空间；大库首次清理可能耗时较长，可临时改false",
+    "不动的表": "ip_status黑名单(手工维护)、audit_log审计(长期保留)、users用户库(独立文件)"
+  }
+}

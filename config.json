@@ -1,0 +1,20 @@
+{
+  "SYSLOG_PORT": 514,
+  "HTTP_PORT": 18080,
+  "COOLDOWN": 120,
+  "WEBHOOK_URL": "",
+  "PING_INTERVAL": 10,
+  "WATCH_DEVICES": [],
+  "ALLOW_SOURCES": [],
+  "WATCH_PORTS": [80, 443],
+  "BLOCK_SIDE": "src",
+  "OWN_PUBLIC_IPS": [],
+  "BLOCK_MIN_HITS": 1,
+  "EXPORT_EXCLUDE_WHITELIST": true,
+  "ACK_MIN_RANK": 3,
+  "ACK_RULES": [
+    "疑似暴力破解",
+    "登录失败",
+    "未知DHCP服务器"
+  ]
+}

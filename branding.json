@@ -1,0 +1,18 @@
+{
+  "_说明": "公版品牌与展示单一配置源（仅 root 可修改）。所有页面、登录页、报告 HTML/PNG 与推送出口均从此文件读取；就地编辑与后台共用本文件，禁止双写。",
+  "system_name": "网络安全防护监控系统",
+  "brand": "系统标识",
+  "copyright_brand": "芯越技术",
+  "copyright_sub": "网络安全监控大数据模型",
+  "copyright_extra": "All Rights Reserved.",
+  "auto_year": true,
+  "nav_labels": [
+    "网络安全防护监控中心",
+    "RouterOS日志监控中心",
+    "后台运维管理"
+  ],
+  "local_name": "",
+  "local_lon": null,
+  "local_lat": null,
+  "card_descs": {}
+}
