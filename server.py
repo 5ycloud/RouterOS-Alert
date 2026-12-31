@@ -3,7 +3,7 @@
 """
 RouterOS 日志告警服务（Python 标准库 + 可选 ip2region）
 运行: python3 server.py
-访问: http://<本机IP>:18080
+访问: http://127.0.0.1:18080
 页面分栏: 告警中心(需确认) / 事件记录 / 重点端口访问 / 外部地址 / 截获名单
 截获名单导出: 纯文本 TXT（每行一个 IP），人工核对处理
 
@@ -12,7 +12,7 @@ RouterOS 日志告警服务（Python 标准库 + 可选 ip2region）
   - need_ack=1：重大事件/攻击行为，进「告警中心」，需人工确认（可批量）
   - need_ack=0：普通事件，进「事件记录」，仅留痕、不要求确认
 """
-import base64, hashlib, hmac, io, ipaddress, json, os, queue, re, secrets, socket, socketserver, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, zipfile
+import base64, collections, hashlib, hmac, io, ipaddress, json, os, queue, re, secrets, socket, socketserver, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, zipfile
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -45,6 +45,7 @@ _load_province_cp_from_map()
 
 SYSLOG_PORT = 514
 HTTP_PORT = 18080
+APP_VERSION = "V2.0.0"  # 登录面板右上角版本号徽标
 COOLDOWN = 120           # 同一告警去重窗口（秒）
 WEBHOOK_URL = ""         # 企业微信/钉钉机器人地址，留空则不推送
 
@@ -225,7 +226,7 @@ if not os.path.isfile(CONFIG_PATH):
     save_config(DEFAULTS)
 apply_config(load_config())
 
-# ===== 公版品牌与展示单一配置源（branding.json，仅 root 可修改）=====
+# ===== 开源版本品牌与展示单一配置源（branding.json，仅 root 可修改）=====
 BRANDING_PATH = os.path.join(BASE, "branding.json")
 DEFAULT_BRANDING = {
     "system_name": "网络安全防护监控系统",
@@ -559,7 +560,7 @@ def inject_branding(html, role=""):
 
 load_branding()
 
-# ===== 公版后台可调参数（public_config.json，仅 root 可修改）=====
+# ===== 开源版本后台可调参数（public_config.json，仅 root 可修改）=====
 PUBLIC_CONFIG_PATH = os.path.join(BASE, "public_config.json")
 DEFAULT_PUBLIC = {
     "top_n": 10,
@@ -707,6 +708,56 @@ DB.execute("UPDATE ip_status SET excluded=1 WHERE status='已排除'")
 DB.execute("UPDATE ip_status SET exported=1 WHERE status='已导出'")
 DB.commit()
 DB_LOCK = threading.Lock()
+# FUNC-53 承载方案：单份内存快照 + 写驱动版本号失效 + 重建锁合并并发
+# 读路径零扫库、零外网等待；写库点 bump_version() 精确失效，不用 TTL 盲刷。
+_VER_LOCK = threading.Lock()
+_DATA_VERSION = 0
+_SNAP_LOCK = threading.Lock()
+_EXT_SNAP = {"version": -1, "rows": None}
+
+
+def bump_version(incr_row=None):
+    """写库成功后调用：递增数据版本号；单条写入可增量追加到现有快照，
+    避免一年数据量下每来一条突发告警就全量重建。"""
+    global _DATA_VERSION
+    with _VER_LOCK:
+        _DATA_VERSION += 1
+        ver = _DATA_VERSION
+    if incr_row is not None:
+        with _SNAP_LOCK:
+            rows = _EXT_SNAP.get("rows")
+            # 仅当快照版本恰好是写入前版本时才增量追加，杜绝重复或漏行
+            if rows is not None and _EXT_SNAP.get("version") == ver - 1:
+                rows.append(incr_row)
+                _EXT_SNAP["version"] = ver
+                _EXT_SNAP["hist"] = None
+
+
+# 同版本派生视图缓存：态势/趋势/黑名单/端口/外部地址共享同一份聚合结果，
+# 避免每次请求重复遍历全量快照行；版本变化整体失效，防缓存膨胀。
+_DERIVED_LOCK = threading.Lock()
+_DERIVED = {}
+_DERIVED_VER = -1
+
+
+def cached_derived(key, fn, *args, **kwargs):
+    ver = _DATA_VERSION
+    with _DERIVED_LOCK:
+        global _DERIVED_VER
+        if _DERIVED_VER != ver or len(_DERIVED) > 128:
+            _DERIVED.clear()
+            _DERIVED_VER = ver
+        ck = (ver, key)
+        if ck in _DERIVED:
+            return _DERIVED[ck]
+    r = fn(*args, **kwargs)
+    with _DERIVED_LOCK:
+        if _DATA_VERSION == ver:
+            _DERIVED[ck] = r
+    return r
+
+
+iploc.set_enhance_callback(bump_version)
 # A1/A7/A4：进程启动时间、采集暂停开关与自动备份状态
 PROC_START = time.time()
 CAPTURE_PAUSED = False
@@ -715,7 +766,7 @@ BACKUP_STATE_FILE = os.path.join(BASE, "backup_state.json")
 MODULE_STATE_FILE = os.path.join(BASE, "module_state.json")
 MODULE_BUSY = set()
 MODULE_BUSY_LOCK = threading.Lock()
-# 公版运维：归属地在线增强任务状态（仅 root 显式触发，不随启动自动联网）
+# 开源版本运维：归属地在线增强任务状态（仅 root 显式触发，不随启动自动联网）
 ENHANCE_STATE = {"running": False, "total": 0, "done": 0, "ok": 0, "enhanced": 0,
                  "cached": 0, "offline_ok": 0, "fail": 0, "stop": False, "msg": ""}
 ENHANCE_LOCK = threading.Lock()
@@ -1037,6 +1088,7 @@ def migrate_external_location():
                 (ext, loc, rid))
         if fixes:
             DB.commit()
+            bump_version()
     return len(fixes)
 
 
@@ -1064,11 +1116,29 @@ def push(event, data):
             pass
 
 
+# FUNC-56：告警 Webhook 合并节流，突发告警不阻塞 syslog 采集线程
+_NOTIFY_LOCK = threading.Lock()
+_NOTIFY_LAST = 0.0
+_NOTIFY_PENDING = 0
+_NOTIFY_WINDOW = 10.0
+
+
 def notify(row):
+    global _NOTIFY_LAST, _NOTIFY_PENDING
     if not WEBHOOK_URL:
         return
+    now = time.time()
+    with _NOTIFY_LOCK:
+        _NOTIFY_PENDING += 1
+        if now - _NOTIFY_LAST < _NOTIFY_WINDOW:
+            return
+        merged = _NOTIFY_PENDING
+        _NOTIFY_PENDING = 0
+        _NOTIFY_LAST = now
     text = "【RouterOS告警】%s | %s | %s\n%s" % (
         row["sev"], row["router"], row["rule"], row["msg"])
+    if merged > 1:
+        text += "\n（本次合并 %d 条告警）" % merged
     body = json.dumps({"msgtype": "text", "text": {"content": text}}).encode()
     req = urllib.request.Request(WEBHOOK_URL, data=body,
                                  headers={"Content-Type": "application/json"})
@@ -1136,23 +1206,248 @@ def block_candidate(src_ip, dst_ip):
     return ""
 
 
+# ===== XL-20：外部地址统一数据源（告警破解 IP + 重点端口命中 IP）=====
+# 告警文本与防火墙连接日志结构不同，按真实 RouterOS 样本（D:/alerts.db 15 类骨架）解析：
+#   1) login failure for user <u> from <IP> via <api|winbox|ssh|web>
+#   2) phase1 negotiation failed due to time up <A>[500]\s*<=>\s*<B>[port]（两种空格写法均兼容）
+#   3) <IP> phase1 negotiation failed / failed to get valid proposal
+# 不含 IP 的文本（no common ciphers / unknown certificate / no suitable proposal found 等）跳过。
+_ALERT_LOGIN_IP = re.compile(r"login failure\b.*?\bfrom\s+(\d+\.\d+\.\d+\.\d+)", re.I)
+_ALERT_PHASE1_IP = re.compile(r"(\d+\.\d+\.\d+\.\d+)\[\d+\]\s*<=>\s*(\d+\.\d+\.\d+\.\d+)\[\d+\]", re.I)
+_ALERT_LEAD_IP = re.compile(r"^(\d+\.\d+\.\d+\.\d+)\s+(?:phase1 negotiation failed|failed to get valid proposal)", re.I)
+_ALERT_ATTACK_HINT = re.compile(
+    r"login failure|phase1 negotiation failed|failed to get valid proposal|疑似暴力破解", re.I)
+
+
+def _attack_ip_from_alert(msg):
+    """从单条告警文本提取外部攻击者公网 IP；不可解析 / 内网 / 自身公网返回空串。"""
+    s = msg or ""
+    if not _ALERT_ATTACK_HINT.search(s):
+        return ""
+    m = _ALERT_LOGIN_IP.search(s)
+    if m:
+        cand = m.group(1)
+    else:
+        m = _ALERT_PHASE1_IP.search(s)
+        if m:
+            a, b = m.group(1), m.group(2)
+            # 自身公网通常在 A 端；取非自身公网的对端
+            cand = a if (b in OWN_PUBLIC_IPS and a not in OWN_PUBLIC_IPS) else b
+        else:
+            m = _ALERT_LEAD_IP.match(s)
+            cand = m.group(1) if m else ""
+    return block_candidate(cand, "") if cand else ""
+
+
+# XL-24：直连对外开放端口（UDP 500/4500/1701、TCP 22/23/8291/8728/8729 等）不经
+# dstnat 连接日志，爆破记录来自告警文本。以下仅按文本证据提取命中端口，无证据留 0，绝不伪造。
+_ALERT_PORT_PAIR = re.compile(
+    r"(\d+\.\d+\.\d+\.\d+)\[(\d+)\]\s*<=>\s*(\d+\.\d+\.\d+\.\d+)\[(\d+)\]", re.I)
+_ALERT_VIA_SERVICE = re.compile(r"\bvia\s+(api-ssl|api|ssh|telnet|winbox)\b", re.I)
+_ALERT_VIA_PORT = {"ssh": 22, "telnet": 23, "winbox": 8291,
+                   "api": 8728, "api-ssl": 8729}
+_ALERT_SERVICE_PORTS = set(WATCH_PORTS) | set(_ALERT_VIA_PORT.values())
+_ALERT_EXPLICIT_PORT = re.compile(
+    r"\[(\d+)\]|\b(?:dst[- ]?port|port)\s*[=: ]\s*(\d+)\b", re.I)
+
+
+def _alert_port_from_alert(msg):
+    """从告警正文提取有证据的命中端口；无可靠证据返回 0。
+    规则：① phase1 A[pa]<=>B[pb] 取自身公网端端口，无自身端时取服务端口集合一端
+    （避免误报对端临时端口）；② login failure ... via <service> 按服务映射；
+    ③ 文本显式 [port] / port N / dst-port=N 且属于 WATCH_PORTS 或服务端口集。"""
+    s = msg or ""
+    svc = _ALERT_SERVICE_PORTS
+    m = _ALERT_PORT_PAIR.search(s)
+    if m:
+        a, pa, b, pb = m.group(1), int(m.group(2)), m.group(3), int(m.group(4))
+        if a in OWN_PUBLIC_IPS and b not in OWN_PUBLIC_IPS:
+            return pa
+        if b in OWN_PUBLIC_IPS and a not in OWN_PUBLIC_IPS:
+            return pb
+        if pa in svc and pb not in svc:
+            return pa
+        if pb in svc and pa not in svc:
+            return pb
+        return 0
+    m = _ALERT_VIA_SERVICE.search(s)
+    if m:
+        return _ALERT_VIA_PORT.get(m.group(1).lower(), 0)
+    for g in _ALERT_EXPLICIT_PORT.finditer(s):
+        p = int(g.group(1) or g.group(2))
+        if p in svc:
+            return p
+    return 0
+
+
+def _build_ext_snapshot():
+    """单趟 SQL 读两张表 + 按 IP 去重查本地归属地，构建一份共享快照。
+    解析与归属地查询全在 DB_LOCK 外完成，不持锁做重活。"""
+    with DB_LOCK:
+        prows = DB.execute(
+            "SELECT time,router,action,proto,src_ip,src_port,dst_ip,dst_port,"
+            "external_ip,location,mac,hit_port FROM port_access").fetchall()
+        arows = DB.execute("SELECT time,router,msg FROM alerts").fetchall()
+    out = []
+    for r in prows:
+        d = dict(r)
+        d["source"] = "port"
+        out.append(d)
+    loc_by_ip = {}
+    parsed_msg = {}
+    for r in arows:
+        msg = r["msg"] or ""
+        p = parsed_msg.get(msg)
+        if p is None:
+            ip = _attack_ip_from_alert(msg)
+            p = (ip, _alert_port_from_alert(msg) if ip else 0)
+            parsed_msg[msg] = p
+        ip, port = p
+        if not ip:
+            continue
+        loc = loc_by_ip.get(ip)
+        if loc is None:
+            loc = iploc.lookup(ip) or ""
+            loc_by_ip[ip] = loc
+        out.append({
+            "time": r["time"] or "", "router": r["router"] or "",
+            "action": "", "proto": "", "src_ip": ip, "src_port": 0,
+            "dst_ip": "", "dst_port": 0, "external_ip": ip,
+            "location": loc, "mac": "",
+            "hit_port": port, "source": "alert",
+        })
+    # 顺带预聚合全量历史分布，供 build_trend 复用，省去二次全量遍历
+    hist = {}
+    total = 0
+    for r in out:
+        ip = r.get("external_ip") or ""
+        if not ip:
+            continue
+        total += 1
+        k = (ip, r.get("location") or "")
+        hist[k] = hist.get(k, 0) + 1
+    _EXT_SNAP["hist"] = (total, [{"external_ip": k[0], "location": k[1], "cnt": v}
+                                 for k, v in hist.items()])
+    return out
+
+
+def _snapshot_hist():
+    """全量历史分布：优先用快照预聚合；增量后现场按快照轻量聚合（不扫库）。"""
+    h = _EXT_SNAP.get("hist")
+    if h is not None:
+        return h
+    hist, total = {}, 0
+    for r in (_EXT_SNAP.get("rows") or []):
+        ip = r.get("external_ip") or ""
+        if not ip:
+            continue
+        total += 1
+        k = (ip, r.get("location") or "")
+        hist[k] = hist.get(k, 0) + 1
+    h = (total, [{"external_ip": k[0], "location": k[1], "cnt": v}
+                 for k, v in hist.items()])
+    _EXT_SNAP["hist"] = h
+    return h
+
+
+def external_records(start="", end=""):
+    """外部地址统一数据源（单份内存快照，全出口共享）：
+      ① port_access 中命中重点端口的外部地址；
+      ② alerts 中按文本规则解析出的登录失败 / 暴力破解 / VPN 认证失败公网源 IP。
+    版本号一致直接返回快照（零扫库、零外网等待）；写库 bump_version() 后由
+    重建锁合并并发重建一次，杜绝 7 次读接口各自全表扫造成的读放大。
+    XL-24：告警来源行按文本证据提取 hit_port，无证据留 0，不伪造端口。"""
+    ver = _DATA_VERSION
+    rows = _EXT_SNAP["rows"]
+    if rows is None or _EXT_SNAP["version"] != ver:
+        with _SNAP_LOCK:
+            ver = _DATA_VERSION
+            if _EXT_SNAP["rows"] is None or _EXT_SNAP["version"] != ver:
+                rows = _build_ext_snapshot()
+                _EXT_SNAP["version"] = ver
+                _EXT_SNAP["rows"] = rows
+            else:
+                rows = _EXT_SNAP["rows"]
+    if start or end:
+        return [r for r in rows
+                if (not start or (r.get("time") or "") >= start)
+                and (not end or (r.get("time") or "") <= end)]
+    return rows
+
+
+def _api_ports_rows():
+    # XL-24 / 准则15.5：命中列表与统一外部地址同源
+    rows = []
+    for r in external_records():
+        d = dict(r)
+        for k, v in (("action", ""), ("proto", ""), ("src_ip", ""),
+                     ("src_port", ""), ("dst_ip", ""), ("dst_port", ""), ("mac", "")):
+            d.setdefault(k, v)
+        if d.get("source") == "alert":
+            d["src_port"] = ""
+            d["dst_port"] = ""
+        rows.append(d)
+    rows.sort(key=lambda x: x.get("time") or "", reverse=True)
+    return rows[:1000]
+
+
+def _api_external_rows():
+    # XL-20 / XL-24：外部地址统一数据源（重点端口命中 + 告警破解 IP）
+    gmap = {}
+    for r in external_records():
+        ip = r.get("external_ip") or ""
+        if not ip:
+            continue
+        g = gmap.setdefault(ip, {"external_ip": ip, "cnt": 0, "ports": set(),
+                                 "routers": set(), "last_time": "", "location": ""})
+        g["cnt"] += 1
+        p = str(r.get("hit_port") or "")
+        if p and p != "0":
+            g["ports"].add(p)
+        if r.get("router"):
+            g["routers"].add(r["router"])
+        t = r.get("time") or ""
+        if t > g["last_time"]:
+            g["last_time"] = t
+        loc = r.get("location") or ""
+        if loc and loc not in ("内网地址", "-", "未知"):
+            g["location"] = loc
+    # XL-22 / 准则15.5：显示线按 IP 自身归属地原样输出，不追加/改写文字
+    for k, g in gmap.items():
+        if not g["location"]:
+            g["location"] = iploc.lookup(k) or ""
+    rows = [{"external_ip": k, "location": g["location"], "cnt": g["cnt"],
+             "ports": ",".join(sorted(
+                 g["ports"], key=lambda x: int(x) if x.isdigit() else 0)),
+             "routers": ",".join(sorted(g["routers"])), "last_time": g["last_time"]}
+            for k, g in gmap.items()]
+    rows.sort(key=lambda x: x["last_time"], reverse=True)
+    rows.sort(key=lambda x: -x["cnt"])
+    return rows
+
+
+def api_ports_rows():
+    return cached_derived(("ports",), _api_ports_rows)
+
+
+def api_external_rows():
+    return cached_derived(("external",), _api_external_rows)
+
+
 def _region_of(location):
-    """FUNC-18：归属地 -> 国内/国外/不详。
-    合规口径：港澳台计入国内。判定与 geodata 同源——
-    China 或可解析出中国省级（含港澳台）= 国内；解析出外国 = 国外；否则不详。"""
+    """FUNC-18 / XL-18：归属地 -> 国内/国外/不详。
+    合规口径（红线）：中国香港、中国澳门、中国台湾均属中国，计入国内；
+    唯一权威判定走 geodata.is_domestic()（末位 ISO 优先，港澳台 ISO 归并 China）。
+    态势、趋势、黑名单、导出泛化与报告全部同源，原始归属地文字不做任何追加。"""
     loc = location or ""
-    c = geodata.country_of(loc)
-    if c == "China":
+    if geodata.is_domestic(loc):
         return "国内"
-    # 港澳台 / 国内省份：province_name 只对境内返回非空
-    if geodata.province_name(loc):
-        return "国内"
-    if c:
+    if geodata.country_of(loc):
         return "国外"
     return "不详"
 
 
-def blacklist(start="", end=""):
+def _blacklist_raw(start="", end=""):
     """按封禁 IP 聚合：命中次数、端口、设备、归属地、最近时间、处置状态。
 
     start/end 为 'YYYY-MM-DD HH:MM:SS' 时间串（可空）。命中次数按所选时段
@@ -1166,15 +1461,35 @@ def blacklist(start="", end=""):
     if end:
         where.append("time<=?")
         params.append(end)
-    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    # XL-20：统一外部地址数据源（重点端口命中 + 告警解析的破解 IP）
+    recs = external_records(start, end)
+    gmap = {}
+    for r in recs:
+        ip = block_candidate(r.get("src_ip") or "", r.get("dst_ip") or "")
+        if not ip:
+            continue
+        g = gmap.setdefault(ip, {"cnt": 0, "ports": set(), "routers": set(),
+                                 "last_time": "", "first_time": "", "location": ""})
+        g["cnt"] += 1
+        p = str(r.get("hit_port") or "")
+        if p and p != "0":
+            g["ports"].add(p)
+        if r.get("router"):
+            g["routers"].add(r["router"])
+        t = r.get("time") or ""
+        if t:
+            if t > g["last_time"]:
+                g["last_time"] = t
+            if not g["first_time"] or t < g["first_time"]:
+                g["first_time"] = t
+        loc = r.get("location") or ""
+        if loc and loc not in ("内网地址", "-", "未知"):
+            g["location"] = loc
+    rows = [{"src_ip": ip, "dst_ip": "", "location": g["location"], "cnt": g["cnt"],
+             "ports": ",".join(g["ports"]), "routers": ",".join(g["routers"]),
+             "last_time": g["last_time"], "first_time": g["first_time"]}
+            for ip, g in gmap.items()]
     with DB_LOCK:
-        rows = DB.execute(
-            "SELECT src_ip,dst_ip,location,COUNT(*) cnt,"
-            " GROUP_CONCAT(DISTINCT hit_port) ports,"
-            " GROUP_CONCAT(DISTINCT router) routers,"
-            " MAX(time) last_time, MIN(time) first_time"
-            " FROM port_access" + clause + " GROUP BY src_ip,dst_ip",
-            params).fetchall()
         statuses = {r["ip"]: (r["excluded"], r["exported"]) for r in
                     DB.execute("SELECT ip,excluded,exported FROM ip_status")}
     agg = {}
@@ -1212,12 +1527,20 @@ def blacklist(start="", end=""):
         # FUNC-18：地域判定（国内/国外/不详）。港澳台按国家合规口径计入国内。
         # 判定只在后端一处，前端直接消费 region 字段做统计与筛选。
         a["region"] = _region_of(a["location"])
+        # XL-04：云商判定与 region 同点产出（仅 IPv4 静态段库，未命中不标注）
+        cname, ccode = iploc.cloud_of(a["ip"])
+        a["cloud"], a["cloud_code"] = cname, ccode
         out.append(a)
     # 排序：命中次数降序 → 同次数按最近时间降序（近的在前）→ IP 兜底。
     out.sort(key=lambda x: x["ip"])
     out.sort(key=lambda x: x["last_time"], reverse=True)
     out.sort(key=lambda x: -x["cnt"])
     return out
+
+
+def blacklist(start="", end=""):
+    """FUNC-53：同版本派生视图缓存，避免大表下每次重算全量聚合。"""
+    return cached_derived(("blacklist", start, end), _blacklist_raw, start, end)
 
 
 def set_ip_flag(ip, excluded=None, exported=None):
@@ -1238,6 +1561,7 @@ def set_ip_flag(ip, excluded=None, exported=None):
             " exported=excluded.exported, ts=excluded.ts",
             (ip, "", note, time.time(), ex, exp))
         DB.commit()
+    bump_version()
 
 
 def export_blacklist(items, mode="inc"):
@@ -1262,7 +1586,78 @@ def export_blacklist(items, mode="inc"):
                     " ON CONFLICT(ip) DO UPDATE SET exported=1, ts=excluded.ts",
                     (ip, "", note, now, ex))
             DB.commit()
+        bump_version()
     return text
+
+
+def _all_hit_counts(ips):
+    """按全库统一外部地址总体命中统计 IP 次数（不受时间筛选影响）。
+    XL-20：与名单同源，包含告警解析出的破解 IP，保证泛化判定一致。"""
+    wanted = set(ips or ())
+    hits = collections.Counter()
+    if not wanted:
+        return hits
+    for r in external_records():
+        ext = r.get("external_ip") or ""
+        if ext in wanted:
+            hits[ext] += 1
+    return hits
+
+
+def _port_str(pset):
+    return ",".join(sorted(pset, key=lambda x: int(x) if x.isdigit() else 0))
+
+
+def _ros_add_line(addr, pset, cloud_code):
+    """生成 RouterOS address-list 命令；comment 仅含 ports 与云商，ASCII 安全。"""
+    parts = []
+    if pset:
+        parts.append("ports:" + _port_str(pset))
+    if cloud_code:
+        parts.append("cloud:" + cloud_code)
+    return '/ip/firewall/address-list/add address=%s list=Block_lists comment="%s"' % (
+        addr, " ".join(parts))
+
+
+def build_export_text(items, fmt="plain", rosmode="ip"):
+    """按筛选结果导出；泛化判定一律按全库总体命中，两层不混用。
+    fmt: plain=一对一单 IP；cidr=仅 /24 泛子网段；ros=RouterOS 脚本（ip/range 两方式）。"""
+    items = list(items or [])
+    use_range = (fmt == "cidr") or (fmt == "ros" and rosmode == "range")
+    ports = {a["ip"]: {x for x in str(a.get("ports") or "").split(",") if x} for a in items}
+    out = []
+    if not use_range:
+        for a in items:
+            ip = a["ip"]
+            if fmt == "ros":
+                out.append(_ros_add_line(ip, ports.get(ip, ()), iploc.cloud_of(ip)[1]))
+            else:
+                out.append(ip)
+    else:
+        all_hits = _all_hit_counts([a["ip"] for a in items])
+        groups = {}
+        for a in items:
+            ip = a["ip"]
+            try:
+                cidr = str(ipaddress.ip_network(ip + "/24", strict=False))
+            except ValueError:
+                continue
+            # 国外命中即 /24；国内仅全库单次命中不进泛子网列表；不放 /32
+            if _region_of(iploc.lookup(ip)) == "国内" and all_hits.get(ip, 0) < 2:
+                continue
+            g = groups.setdefault(cidr, {"ports": set(), "clouds": set()})
+            g["ports"].update(ports.get(ip, ()))
+            g["clouds"].add(iploc.cloud_of(ip)[1])
+        for cidr in sorted(groups):
+            g = groups[cidr]
+            clouds = {c for c in g["clouds"] if c}
+            # 段内归属明确（仅一家云商）才写入 cloud，避免混合段误标
+            code = next(iter(clouds)) if len(clouds) == 1 else ""
+            if fmt == "ros":
+                out.append(_ros_add_line(cidr, g["ports"], code))
+            else:
+                out.append(cidr)
+    return "\n".join(out) + ("\n" if out else "")
 
 
 # ===== 后台管理：审计 / 二次认证 / 复原 / 备份 =====
@@ -1377,6 +1772,7 @@ def reset_blacklist_flags():
             " WHERE excluded=1 OR exported=1")
         n = cur.rowcount
         DB.commit()
+    bump_version()
     return n
 
 
@@ -1407,6 +1803,7 @@ def build_backup():
             (tmp, "alerts.db"),
             (iploc.XDB_PATH, "ip2region.xdb"),
             (iploc.CACHE_FILE, "iploc_cache.json"),
+            (iploc.CLOUD_RANGES_FILE, "cloud_ranges.json"),
             (utmp, "users.db"),
         ]
         # A5：全量备份一并纳入 4 份外置配置（存在才打包）
@@ -1416,7 +1813,7 @@ def build_backup():
                 entries.append((cpath, cname))
         manifest = {
             "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "note": "alerts.db=日志/告警/端口/截获名单/审计库；ip2region.xdb=IP归属地资源库；iploc_cache.json=归属地缓存；users.db=用户库(加盐哈希)；另含 4 份外置配置",
+            "note": "alerts.db=日志/告警/端口/截获名单/审计库；ip2region.xdb=IP归属地资源库；iploc_cache.json=归属地缓存；cloud_ranges.json=云商IPv4静态段库；users.db=用户库(加盐哈希)；另含 4 份外置配置",
             "files": [],
             "rows": {},
         }
@@ -1455,6 +1852,7 @@ def reset_business_data():
         DB.execute("DELETE FROM sqlite_sequence WHERE name IN"
                    " ('logs','alerts','port_access')")
         DB.commit()
+    bump_version()
     with DEV_LOCK:
         DEV_STATUS.clear()
 
@@ -1466,7 +1864,7 @@ def restore_config_defaults():
 
 
 def build_backup_file(kind):
-    """单项/全量导出：返回 (bytes, 文件名)。kind ∈ full/db/xdb/cache/users。"""
+    """单项/全量导出：返回 (bytes, 文件名)。kind ∈ full/db/xdb/cache/cloud/users。"""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     if kind == "full":
         return build_backup(), "full-%s.zip" % stamp
@@ -1515,6 +1913,11 @@ def build_backup_file(kind):
         if os.path.isfile(iploc.CACHE_FILE):
             with open(iploc.CACHE_FILE, "rb") as f:
                 return f.read(), "iploc_cache-%s.json" % stamp
+        return None, ""
+    if kind == "cloud":
+        if os.path.isfile(iploc.CLOUD_RANGES_FILE):
+            with open(iploc.CLOUD_RANGES_FILE, "rb") as f:
+                return f.read(), "cloud_ranges-%s.json" % stamp
         return None, ""
     return None, ""
 
@@ -1576,6 +1979,7 @@ def reset_business_data_period(start, end):
         cur = DB.execute("DELETE FROM ip_status" + cond, args)
         counts["ip_status"] = cur.rowcount
         DB.commit()
+    bump_version()
     with DEV_LOCK:
         DEV_STATUS.clear()
     return counts
@@ -1749,7 +2153,8 @@ def restore_database(upload_bytes):
     rollback_db = _rollback_path(os.path.join(BASE, "alerts.db"), stamp)
     rollback_u = _rollback_path(USERS_DB_PATH, stamp)
     file_targets = [("ip2region.xdb", iploc.XDB_PATH),
-                    ("iploc_cache.json", iploc.CACHE_FILE)]
+                    ("iploc_cache.json", iploc.CACHE_FILE),
+                    ("cloud_ranges.json", iploc.CLOUD_RANGES_FILE)]
     file_targets += [(c, os.path.join(BASE, c)) for c in BACKUP_CONFIG_FILES]
     tmp_db = tmp_u = None
     file_rollbacks, changed = [], []
@@ -1806,6 +2211,9 @@ def restore_database(upload_bytes):
             apply_config(load_config())
         iploc._search, iploc._mode_label = iploc._init_offline()
         iploc._load_cache()
+        if "cloud_ranges.json" in names:
+            iploc._cloud_by_octet = iploc._init_cloud()
+        bump_version()
         with DEV_LOCK:
             DEV_STATUS.clear()
         extra = ("；如备份含 users.db，请用备份中的账号密码重新登录" if tmp_u else "")
@@ -1848,7 +2256,7 @@ def restore_database(upload_bytes):
 
 def restore_single(kind, raw):
     """单项恢复：db/users 走占用预检＋在线 backup()＋失败自动回滚；
-    xdb/cache 先备份现状再原子替换，全程不 close 全局连接。"""
+    xdb/cache/cloud 先备份现状再原子替换并热重载，全程不 close 全局连接。"""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     if kind in ("db", "users"):
         is_u = kind == "users"
@@ -1891,8 +2299,16 @@ def restore_single(kind, raw):
                     os.unlink(tmp)
                 except OSError:
                     pass
-    if kind in ("xdb", "cache"):
-        dest = iploc.XDB_PATH if kind == "xdb" else iploc.CACHE_FILE
+    if kind in ("xdb", "cache", "cloud"):
+        dest = {"xdb": iploc.XDB_PATH, "cache": iploc.CACHE_FILE,
+                "cloud": iploc.CLOUD_RANGES_FILE}[kind]
+        if kind == "cloud":
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+                if not isinstance(obj, dict) or not isinstance(obj.get("vendors"), dict):
+                    return False, "云商段库格式无效"
+            except Exception:
+                return False, "云商段库不是合法 JSON"
         rollback = ""
         try:
             if os.path.exists(dest):
@@ -1906,11 +2322,15 @@ def restore_single(kind, raw):
             _atomic_write(dest, raw)
             if kind == "xdb":
                 iploc._search, iploc._mode_label = iploc._init_offline()
-            else:
+            elif kind == "cache":
                 iploc._load_cache()
+            else:
+                iploc._cloud_by_octet = iploc._init_cloud()
+            bump_version()
             extra = "；恢复前已备份为 %s" % rollback if rollback else ""
             return True, "%s已恢复并热重载%s" % (
-                "IP 离线库" if kind == "xdb" else "归属地缓存", extra)
+                {"xdb": "IP 离线库", "cache": "归属地缓存",
+                 "cloud": "云商段库"}[kind], extra)
         except Exception as e:
             if rollback and os.path.exists(rollback):
                 try:
@@ -1971,12 +2391,15 @@ def _situation_range_bounds(key):
 
 
 def _seg_after_province(loc, province):
-    """取归属串中省级 token 之后紧邻的一段原文（未去「市」尾缀）；找不到省返回空串。"""
+    """取归属串中省级 token 之后紧邻的一段原文（未去「市」尾缀）；找不到省返回空串。
+    支持相邻两词组合（Hong Kong / 中国 香港），与 geodata.province_name 同源。"""
     toks = (loc or "").split()
-    for i, t in enumerate(toks):
-        key = t.strip()
-        if geodata.PROVINCE_ALIAS.get(key) == province or geodata.PROVINCE_ALIAS.get(key.lower()) == province:
-            return toks[i + 1].strip() if len(toks) > i + 1 else ""
+    for n in (2, 1):
+        for i in range(len(toks) - n + 1):
+            combo = " ".join(toks[i:i + n]).strip()
+            if geodata.PROVINCE_ALIAS.get(combo) == province or \
+               geodata.PROVINCE_ALIAS.get(combo.lower()) == province:
+                return toks[i + n].strip() if len(toks) > i + n else ""
     return ""
 
 
@@ -2037,24 +2460,25 @@ def _city_coord_from_loc(loc, province, city, prov_cp):
     return _offset_coord(prov_cp, city)
 
 
-def build_situation(range_key="all", zone="all"):
-    """唯一数据源 port_access（外部地址），按时间段精确聚合攻防态势数据。
+def _build_situation_raw(range_key="all", zone="all"):
+    """XL-20：唯一数据源 external_records()（统一外部地址：重点端口命中 + 告警破解 IP），
+    按时间段精确聚合攻防态势数据。
     返回 world/worldCity（全球：国家→城市）与 china/chinaDistrict（国内：省级→市级，点位取 china.json 自带 cp）。"""
     start, end = _situation_range_bounds(range_key)
-    with DB_LOCK:
-        if start is None:
-            rows = DB.execute(
-                "SELECT location, external_ip, COUNT(*) cnt, MAX(time) last_time FROM port_access "
-                "WHERE external_ip<>'' GROUP BY location, external_ip").fetchall()
-            last = DB.execute("SELECT MAX(time) t FROM port_access WHERE external_ip<>''").fetchone()
-        else:
-            rows = DB.execute(
-                "SELECT location, external_ip, COUNT(*) cnt, MAX(time) last_time FROM port_access "
-                "WHERE external_ip<>'' AND time>=? AND time<=? GROUP BY location, external_ip",
-                (start, end)).fetchall()
-            last = DB.execute(
-                "SELECT MAX(time) t FROM port_access WHERE external_ip<>'' AND time>=? AND time<=?",
-                (start, end)).fetchone()
+    recs = external_records(start or "", end or "")
+    gmap = {}
+    last = ""
+    for r in recs:
+        ext, loc, t = r.get("external_ip") or "", r.get("location") or "", r.get("time") or ""
+        if not ext:
+            continue
+        if t > last:
+            last = t
+        g = gmap.setdefault((loc, ext), {"location": loc, "external_ip": ext, "cnt": 0, "last_time": ""})
+        g["cnt"] += 1
+        if t > g["last_time"]:
+            g["last_time"] = t
+    rows = list(gmap.values())
     world_map, china_map = {}, {}
     # FUNC-15：来源不详汇总（特殊方案出口，准则十二）。识别不出的记录不再静默丢弃，
     # 也不伪装成精确坐标点——统一汇总为一条带 unknown 标记的条目，仅进柱状图、不进地图。
@@ -2085,7 +2509,7 @@ def build_situation(range_key="all", zone="all"):
             wn["value"] += cnt
             if last_t > wn["last"]:
                 wn["last"] = last_t
-        if zone in ("all", "china") and c_en == "China":
+        if zone in ("all", "china") and geodata.is_domestic(loc):
             # 国内两级：第一层省级（点位取 china.json 自带 cp），下钻到市级（不展示 IP）
             province = geodata.province_name(loc)
             if not province:  # 兜底：省级缺失归入来源不详，不再伪造"未知"中心点
@@ -2131,7 +2555,7 @@ def build_situation(range_key="all", zone="all"):
         return out
 
     result = {"range": range_key, "zone": zone,
-              "updated": (last["t"] if last and last["t"] else "")}
+              "updated": last}
     if zone in ("all", "world"):
         result["world"] = to_rows(world_map)
         result["worldCity"] = to_drill(world_map)
@@ -2141,11 +2565,17 @@ def build_situation(range_key="all", zone="all"):
     return result
 
 
-def build_trend(range_key="24h", start=None, end=None):
+def build_situation(range_key="all", zone="all"):
+    """FUNC-53：同版本派生视图缓存，避免大表下每次重算全量态势。"""
+    return cached_derived(("situation", range_key, zone),
+                          _build_situation_raw, range_key, zone)
+
+
+def _build_trend_raw(range_key="24h", start=None, end=None):
     """趋势图与 TOP10 的只读数据源：port_access（外部地址），口径与第一板块 build_situation 完全一致。
     range_key 决定分桶粒度：live=秒、24h=15分钟、7d+=自然日；live 与 24h 同取当日 00:00~now 累计，仅粒度不同。
     start/end 为前端按自然周期锚定与拖动算出的绝对窗口（'YYYY-MM-DD HH:MM:SS'）。
-    cn=country_of(location)=='China'，ab=其他国家，unk=国家识别不出（仅计入全球合计）。
+    cn=geodata.is_domestic(location)（含港澳台，合规口径），ab=其他国家，unk=国家识别不出（仅计入全球合计）。
     """
     rk = range_key if range_key in ("live", "24h", "7d", "30d", "90d", "180d", "365d") else "24h"
     now = datetime.now()
@@ -2171,20 +2601,18 @@ def build_trend(range_key="24h", start=None, end=None):
     last = ""
     fine = rk in ("live", "24h")
     hits = [] if fine else None
-    with DB_LOCK:
-        rows = DB.execute(
-            "SELECT time, external_ip, location FROM port_access "
-            "WHERE external_ip<>'' AND time>=? AND time<=? ORDER BY time", (start, end)).fetchall()
-        hrows = DB.execute(
-            "SELECT external_ip, location, COUNT(*) cnt FROM port_access "
-            "WHERE external_ip<>'' GROUP BY external_ip, location").fetchall()
-        hist_total = DB.execute("SELECT COUNT(*) c FROM port_access WHERE external_ip<>''").fetchone()["c"]
+    # XL-20：趋势与全球/国内统计同源使用统一外部地址（重点端口命中 + 告警破解 IP）
+    rows = [r for r in external_records(start, end) if r.get("external_ip")]
+    rows.sort(key=lambda r: r.get("time") or "")
+    # FUNC-53：复用快照预聚合的历史分布，不重复全量遍历
+    external_records()
+    hist_total, hrows = _snapshot_hist()
     for r in rows:
         t, ip, loc = r["time"] or "", r["external_ip"] or "", r["location"] or ""
         if t > last:
             last = t
         c_en = geodata.country_of(loc)
-        is_cn = c_en == "China"
+        is_cn = geodata.is_domestic(loc)
         is_ab = bool(c_en) and not is_cn
         if hits is not None:
             if len(hits) < 5000:
@@ -2233,6 +2661,12 @@ def build_trend(range_key="24h", start=None, end=None):
     return out
 
 
+def build_trend(range_key="24h", start=None, end=None):
+    """FUNC-53：同版本派生视图缓存（live/24h 按秒推进窗口，秒级失效）。"""
+    return cached_derived(("trend", range_key, start, end, int(time.time())),
+                          _build_trend_raw, range_key, start, end)
+
+
 def need_confirm(sev, rule):
     """判定是否需要人工确认：严重级别或安全类规则"""
     if SEV_RANK.get(sev, 7) <= ACK_MIN_RANK:
@@ -2264,6 +2698,12 @@ def record_port_access(ts, router, msg, emit=True):
             "external_ip,location,mac,hit_port) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (ts, router, action, proto, src_ip, src_port, dst_ip, dst_port, ext, location, mac, hit))
         DB.commit()
+    bump_version({
+        "time": ts, "router": router, "action": action, "proto": proto,
+        "src_ip": src_ip, "src_port": src_port, "dst_ip": dst_ip, "dst_port": dst_port,
+        "external_ip": ext, "location": location, "mac": mac, "hit_port": hit,
+        "source": "port",
+    })
     if emit:
         push("ports", {"time": ts, "router": router, "external_ip": ext,
                        "location": location, "hit_port": hit, "src_ip": src_ip, "dst_ip": dst_ip})
@@ -2307,6 +2747,14 @@ def evaluate(ts, router, sev, topic, msg):
             (time.time(), ts, router, level, sev, rule, topic, msg, fp, ack))
         DB.commit()
         row = dict(DB.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 1").fetchone())
+    _ip = _attack_ip_from_alert(msg)
+    bump_version({
+        "time": ts, "router": router, "action": "", "proto": "",
+        "src_ip": _ip, "src_port": 0, "dst_ip": "", "dst_port": 0,
+        "external_ip": _ip, "location": iploc.lookup(_ip) or "",
+        "mac": "", "hit_port": _alert_port_from_alert(msg) if _ip else 0,
+        "source": "alert",
+    } if _ip else None)
     push("alert" if ack else "event", row)
     if ack:
         notify(row)
@@ -2315,9 +2763,34 @@ def evaluate(ts, router, sev, topic, msg):
 # ===== 历史日志导入（导出明文 txt → 归一化 → 仅入库呈现）=====
 IMPORT_ROUTER = "未指定设备"                                                          # 导出日志无设备名字段，统一标注
 IMPORT_TIME = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+(.+)$")
+_IMPORT_PREFIX = re.compile(r"^[A-Za-z0-9_-]+:\s+")
 
 
-def parse_import_line(line):
+def norm_import_router(name):
+    """导入设备名：用户自定义，留空用默认；去控制符、限长 32。"""
+    s = re.sub(r"[\x00-\x1f\x7f]", "", str(name or "")).strip()
+    return s[:32] or IMPORT_ROUTER
+
+
+def _norm_log_key(ts, msg):
+    """跨库归一化比对键 (时间, 正文)：去掉导出行多出的 dstnat: 等动作前缀并压缩空白，
+    与实时 parse() 的正文字段对齐。仅用于比对，不改变入库原文。"""
+    m = _IMPORT_PREFIX.sub("", str(msg or "").strip(), count=1)
+    return (str(ts or "").strip(), re.sub(r"\s+", " ", m).strip())
+
+
+def _conn_7key(ts, msg):
+    """重点端口连接的 7 字段精确计数键；未命中重点端口返回 None。"""
+    m = CONN.search(msg)
+    if not m or watch_port_match(msg) is None:
+        return None
+    pm, am = PRORE.search(msg), ACTRE.match(msg)
+    return (str(ts or "").strip(), m.group(1), int(m.group(2)),
+            m.group(3), int(m.group(4)),
+            am.group(1) if am else "", pm.group(1) if pm else "")
+
+
+def parse_import_line(line, router=None):
     """解析 RouterOS 导出明文行：' 2026-12-15 14:50:10 firewall,info dstnat: ...'
     返回 (ts, router, sev, topic, msg)；# 头行/空行/无法识别返回 None。"""
     s = line.strip()
@@ -2335,46 +2808,80 @@ def parse_import_line(line):
         if p.lower() in SEV_RANK:
             sev = p.lower()
             break
-    return ts, IMPORT_ROUTER, sev, topic, (body or rest).strip()
+    return ts, (norm_import_router(router) if router is not None else IMPORT_ROUTER), sev, topic, (body or rest).strip()
 
 
-def import_logs_text(text):
+def import_logs_text(text, router=None):
     """批量导入导出的明文日志：只入库 logs + 重点端口，不评估告警、不推送。
-    去重键 = sha256(整份文件内容)：同一份文件重复上传不产生双份；
-    文件内部完全相同的时间+消息是两条真实事件，全部保留。返回统计 dict。"""
+    去重：①整份文件 sha256 命中 import_seen 直接跳过；②跨库按归一化
+    (时间,正文) 比对，库内已有不重复写 logs；③重点端口按 7 字段精确计数
+    补差 max(0, N_file - N_exist)，防止重叠导入命中翻倍；文件内同一时刻的
+    多条真实事件全部保留。返回统计 dict。"""
+    router = norm_import_router(router)
     file_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
     stats = {"lines": 0, "parsed": 0, "dup": 0, "logs": 0, "ports": 0, "skipped": 0}
+    raw_lines = text.splitlines()
+    stats["lines"] = len(raw_lines)
     with DB_LOCK:
         if DB.execute("SELECT 1 FROM import_seen WHERE hash=?", (file_hash,)).fetchone():
-            stats["lines"] = len(text.splitlines())
-            stats["dup"] = sum(1 for l in text.splitlines()
-                               if parse_import_line(l) is not None)
-            stats["skipped"] = stats["lines"] - sum(
-                1 for l in text.splitlines() if l.strip())
+            for l in raw_lines:
+                if parse_import_line(l, router) is None:
+                    stats["skipped"] += 1
+                else:
+                    stats["dup"] += 1
             return stats
-    for raw in text.splitlines():
-        stats["lines"] += 1
-        p = parse_import_line(raw)
+    parsed = []
+    for raw in raw_lines:
+        p = parse_import_line(raw, router)
         if not p:
             stats["skipped"] += 1
             continue
-        ts, router, sev, topic, msg = p
+        ts, rtr, sev, topic, msg = p
         try:
             epoch = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").timestamp()
         except Exception:
             epoch = time.time()
-        with DB_LOCK:
+        parsed.append((epoch, ts, rtr, sev, topic, msg))
+    if not parsed:
+        return stats
+    stats["parsed"] = len(parsed)
+    ts_min, ts_max = min(x[1] for x in parsed), max(x[1] for x in parsed)
+    with DB_LOCK:
+        db_keys = {_norm_log_key(r["time"], r["msg"]) for r in
+                   DB.execute("SELECT time,msg FROM logs WHERE time>=? AND time<=?",
+                              (ts_min, ts_max))}
+        exist_counts = collections.Counter()
+        for r in DB.execute(
+                "SELECT time,src_ip,src_port,dst_ip,dst_port,action,proto"
+                " FROM port_access WHERE time>=? AND time<=?", (ts_min, ts_max)):
+            exist_counts[(r["time"], r["src_ip"], r["src_port"], r["dst_ip"],
+                          r["dst_port"], r["action"] or "", r["proto"] or "")] += 1
+        file_counts = collections.Counter()
+        for x in parsed:
+            k = _conn_7key(x[1], x[5])
+            if k:
+                file_counts[k] += 1
+        remain = {k: max(0, n - exist_counts[k]) for k, n in file_counts.items()}
+        for epoch, ts, rtr, sev, topic, msg in parsed:
+            key = _norm_log_key(ts, msg)
+            if key in db_keys:
+                stats["dup"] += 1
+                continue
             DB.execute(
                 "INSERT INTO logs(ts,time,router,sev,topic,msg) VALUES(?,?,?,?,?,?)",
-                (epoch, ts, router, sev, topic, msg))
-        stats["logs"] += 1
-        stats["parsed"] += 1
-        if record_port_access(ts, router, msg, emit=False):
-            stats["ports"] += 1
+                (epoch, ts, rtr, sev, topic, msg))
+            stats["logs"] += 1
+    # record_port_access 内部自行获取 DB_LOCK（不可重入），必须在锁外调用
+    for epoch, ts, rtr, sev, topic, msg in parsed:
+        k = _conn_7key(ts, msg)
+        if k and remain.get(k, 0) > 0:
+            if record_port_access(ts, rtr, msg, emit=False):
+                stats["ports"] += 1
+                remain[k] -= 1
     with DB_LOCK:
         DB.execute(
             "INSERT INTO import_seen(hash,ts,router,time,msg) VALUES(?,?,?,?,?)",
-            (file_hash, time.time(), IMPORT_ROUTER, "", "(整份文件去重标记)"))
+            (file_hash, time.time(), router, "", "(整份文件去重标记)"))
         DB.commit()
     return stats
 
@@ -2487,6 +2994,7 @@ window.addEventListener('resize',function(){
          ('<button class="navpw" id="navEdit" onclick="toggleBrandEdit()">编辑界面</button>' if role == "root" else ""))
 
 NAV_CSS = """.topnav{position:sticky;top:0;z-index:20;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:16px;height:56px;padding:0 32px;background:#1f2329;border-bottom:1px solid #333940}
+.topnav button,.topnav a{line-height:normal;font-family:inherit}
 .navcenter{display:flex;gap:40px;justify-self:center;height:100%}
 .navcenter a{display:flex;align-items:center;gap:6px;color:#c9cdd4;text-decoration:none;font-size:14px;font-weight:700;letter-spacing:.02em;border-bottom:4px solid transparent;white-space:nowrap}
 .navcenter a svg{width:18px;height:18px;flex:none;stroke:currentColor}
@@ -2495,6 +3003,8 @@ NAV_CSS = """.topnav{position:sticky;top:0;z-index:20;display:grid;grid-template
 .navright{justify-self:end;display:flex;gap:12px;align-items:center;font-size:13px;color:#c9cdd4;padding-right:24px}
 .navwho{font-weight:700;color:#e5e6eb;white-space:nowrap}
 .navpw{background:#333940;color:#c9cdd4;border:1px solid #4a5059;border-radius:6px;padding:6px 12px;font-size:13px;cursor:pointer;text-decoration:none;white-space:nowrap;margin-right:0}
+/* v2.5.0 UI：悬停反色（浅灰底 #e5e6eb + 深色字 #1f2329），覆盖各页全局 button:hover，三页统一 */
+.topnav button.navpw:hover,.topnav a.navpw:hover,.topnav button.navico:hover{background:#e5e6eb;border-color:#d0d3d8;color:#1f2329}
 .navico{display:none;width:34px;height:34px;align-items:center;justify-content:center;background:#333940;border:1px solid #4a5059;border-radius:6px;color:#c9cdd4;cursor:pointer;padding:0;flex:none}
 .navico svg{width:19px;height:19px}
 .navico:hover,.navico.on{color:#fff;border-color:#6b7280}
@@ -2517,7 +3027,7 @@ DASHBOARD_PAGE = r"""<!DOCTYPE html>
 <title>全球攻防态势实时分析</title>
 <style>
 *{box-sizing:border-box}html{background:#f5f6f8;scrollbar-gutter:stable}body{margin:0 auto;max-width:1440px;background:#f5f6f8;color:#1f2329;font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;padding:0 16px 16px}
-.sec{text-align:center}header{background:#fff;border-bottom:1px solid #e5e6eb;padding:14px 0;margin-bottom:20px;display:flex;justify-content:center;align-items:center;position:relative}.head{display:flex;flex-direction:column;align-items:center;gap:5px}h1{font-size:21px;font-weight:600;margin:0;letter-spacing:.5px}.meta{font-size:13px;color:#86909c}.ref{color:#1a9c4a}.sub-inline{font-size:14px;font-weight:400;color:#1a9c4a;margin-left:14px;vertical-align:middle}
+.sec{text-align:center}header{background:#fff;border:1px solid #e5e6eb;border-top:0;border-radius:0 0 8px 8px;padding:14px 0;margin-bottom:20px;display:flex;justify-content:center;align-items:center;position:relative}.head{display:flex;flex-direction:column;align-items:center;gap:5px}h1{font-size:21px;font-weight:600;margin:0;letter-spacing:.5px}.meta{font-size:13px;color:#86909c}.ref{color:#1a9c4a}.sub-inline{font-size:14px;font-weight:400;color:#1a9c4a;margin-left:14px;vertical-align:middle}
 .legend{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;font-size:12px;color:#4e5969}
 .rowbar .legend{position:absolute;left:50%;transform:translateX(-50%);margin:0;white-space:nowrap}
 @media(max-width:1200px){.rowbar{flex-wrap:wrap}.rowbar .legend{position:static;transform:none;order:3;width:100%;justify-content:center;margin-top:4px}}
@@ -2968,6 +3478,29 @@ function mapRippleLocal(gs){return 2+2*gs;}
     return {backgroundColor:'transparent',tooltip:{trigger:'item',backgroundColor:'#fff',borderColor:BORDER,textStyle:{color:FG,fontSize:12},formatter:function(p){return p.name;}},geo:geo,series:seriesOf(src,t)};
   }
   var TOPN=10;
+  // FUNC-57/UI-123：地图与柱状图 Top10 同源（排序口径与 bar() 的 asc 完全一致）；
+  // 图例/色阶仍按全量阈值计算；仅地图放大并停住 idle 后才用同一份已加载全量数据展开，不重新查库。
+  function topRowsOf(rows,limit){
+    var sorted=rows.slice().sort(function(a,b){return (a.value||0)-(b.value||0);});
+    var cut=sorted.length-limit;
+    return cut>0?sorted.slice(cut):sorted;
+  }
+  var zoomedW=false,zoomedC=false,topIdleW=null,topIdleC=null;
+  function visibleMapSrc(zone){
+    var full=zone==='w'?fullW:fullC,zoomed=zone==='w'?zoomedW:zoomedC;
+    return zoomed?full:topRowsOf(full,TOPN);
+  }
+  function applyMapTop(zone){
+    var isW=zone==='w',inst=isW?cw:cc;
+    if(!inst)return;
+    var thr=isW?THR_W:THR_C,src=scaleSrc(visibleMapSrc(zone),isW?filterW:filterC);
+    inst.setOption({series:seriesOf(src,thr)},{replaceMerge:['series']});
+    requestAnimationFrame(function(){applyLabelFix(inst,document.getElementById(isW?'mapWorld':'mapChina'));});
+  }
+  function resetMapTop(zone){
+    if(zone==='w'){zoomedW=false;if(topIdleW)clearTimeout(topIdleW);topIdleW=null;}
+    else{zoomedC=false;if(topIdleC)clearTimeout(topIdleC);topIdleC=null;}
+  }
   function topTitle(t){return t.replace('排行','排行 TOP 10');}
   // 动态刻度：按当前数据最大值取整，让最长柱接近满格；空数据留保底值
   function dynMax(rows){
@@ -3054,8 +3587,8 @@ function mapRippleLocal(gs){return 2+2*gs;}
     document.getElementById('btnCityView').className=sw==='country'?'on':'';
     document.getElementById('btnChinaView').className=sc==='province'?'on':'';
   }
-  function drawWorld(){var s=stateW();var src=scaleSrc(s.src,filterW);THR_W=thresholds(src);cw.setOption(mapOpt('world',src,s.geo,THR_W),true);bar('barWorld',src,s.title,350,rangeLabel(filterW),TOPN,THR_W);paintLegend('#worldBlock .legend',THR_W);document.getElementById('capWorld').textContent=s.cap;fullW=src;titleW=s.title;rangeW=rangeLabel(filterW);toggleMore('World',src.length);markBtns();if(document.getElementById('modalWorld').style.display==='flex')openModal('World');requestAnimationFrame(function(){applyLabelFix(cw,document.getElementById('mapWorld'));});}
-  function drawChina(){var s=stateC();var src=scaleSrc(s.src,filterC);THR_C=thresholds(src);cc.setOption(mapOpt('china',src,s.geo,THR_C),true);bar('barChina',src,s.title,140,rangeLabel(filterC),TOPN,THR_C);paintLegend('#chinaBlock .legend',THR_C);document.getElementById('capChina').textContent=s.cap;fullC=src;titleC=s.title;rangeC=rangeLabel(filterC);toggleMore('China',src.length);markBtns();if(document.getElementById('modalChina').style.display==='flex')openModal('China');requestAnimationFrame(function(){applyLabelFix(cc,document.getElementById('mapChina'));});}
+  function drawWorld(){resetMapTop('w');var s=stateW();var src=scaleSrc(s.src,filterW);THR_W=thresholds(src);cw.setOption(mapOpt('world',topRowsOf(src,TOPN),s.geo,THR_W),true);bar('barWorld',src,s.title,350,rangeLabel(filterW),TOPN,THR_W);paintLegend('#worldBlock .legend',THR_W);document.getElementById('capWorld').textContent=s.cap;fullW=src;titleW=s.title;rangeW=rangeLabel(filterW);toggleMore('World',src.length);markBtns();if(document.getElementById('modalWorld').style.display==='flex')openModal('World');requestAnimationFrame(function(){applyLabelFix(cw,document.getElementById('mapWorld'));});}
+  function drawChina(){resetMapTop('c');var s=stateC();var src=scaleSrc(s.src,filterC);THR_C=thresholds(src);cc.setOption(mapOpt('china',topRowsOf(src,TOPN),s.geo,THR_C),true);bar('barChina',src,s.title,140,rangeLabel(filterC),TOPN,THR_C);paintLegend('#chinaBlock .legend',THR_C);document.getElementById('capChina').textContent=s.cap;fullC=src;titleC=s.title;rangeC=rangeLabel(filterC);toggleMore('China',src.length);markBtns();if(document.getElementById('modalChina').style.display==='flex')openModal('China');requestAnimationFrame(function(){applyLabelFix(cc,document.getElementById('mapChina'));});}
   function bindBack(){
     function b(ids,hist,draw,capId,zone){
       function back(e,quiet){
@@ -3334,15 +3867,21 @@ function mergeDayCache(bks){
   (bks||[]).forEach(function(b){m[b.t]=b;});
   DAY_CACHE.buckets=Object.keys(m).sort().map(function(k){return m[k];});
 }
+var TREND_INFLIGHT=false,TREND_AGAIN=false,TREND_CTRL=null;
 function fetchTrendNow(cb,s,e){
-  var r=ST.range,seq=++REQ_SEQ;
+  if(TREND_INFLIGHT){TREND_AGAIN=true;return}
+  var r=ST.range,ctrl=new AbortController();TREND_CTRL=ctrl;TREND_INFLIGHT=true;
+  var to=setTimeout(function(){try{ctrl.abort()}catch(x){}},8000);
   var url='/api/trend?range='+encodeURIComponent(r)+(s?'&start='+encodeURIComponent(s):'')+(e?'&end='+encodeURIComponent(e):'');
-  fetch(url).then(function(x){return x.json();}).then(function(j){
-    if(seq!==REQ_SEQ)return;
+  fetch(url,{signal:ctrl.signal}).then(function(x){return x.json();}).then(function(j){
     DATA=j;
     if(DAY_CACHE.loaded&&r!=='live'&&r!=='24h')mergeDayCache(j.buckets);
     if(cb)cb();else render();
-  }).catch(function(){});
+  }).catch(function(){}).finally(function(){
+    clearTimeout(to);
+    if(TREND_CTRL===ctrl){TREND_CTRL=null;TREND_INFLIGHT=false}
+    if(TREND_AGAIN){TREND_AGAIN=false;fetchTrend(cb)}
+  });
 }
 function fetchTrend(cb){
   var r=ST.range,now=nowMs(),s='',e='';
@@ -3444,11 +3983,11 @@ function topCounts(r,d){
   return {cn:objOf(t.cn),ab:objOf(t.ab)};
 }
 function toList(obj,only){
+  // XL-23 / 准则15.5：归类已由后端 is_domestic() 分为 top.cn/top.ab 下发，
+  // 前端不再用显示文本前缀二次判定（显示线原样、归类线走结构化字段）
   var arr=[];
   Object.keys(obj).forEach(function(k){
     var p=k.split('|'),loc=p[1]||'';
-    if(only==='cn'&&loc.indexOf('中国 ')!==0)return;
-    if(only==='ab'&&loc.indexOf('中国 ')===0)return;
     arr.push({ip:p[0],loc:loc,n:obj[k]});
   });
   return arr.sort(function(a,b){return b.n-a.n;}).slice(0,__B_TOPN__);
@@ -4077,10 +4616,19 @@ window.__trVerify={getInfo:function(){return document.getElementById('trWininfo'
   cw.on('georoam',function(){
     if(armedW&&curW().t==='world'){var g=cw.getOption().geo[0];if((g.zoom||1)<=1.0001){armedW=false;cw.setOption({geo:{roam:false}});}}
     if(lblTimerW)clearTimeout(lblTimerW);lblTimerW=setTimeout(function(){lblTimerW=null;applyLabelFix(cw,document.getElementById('mapWorld'));},120);
+    // UI-123：放大后鼠标停住一刹（320ms idle）才用同一份 fullW 展开全量，不查库；缩回默认即回 Top10
+    if(topIdleW)clearTimeout(topIdleW);topIdleW=setTimeout(function(){
+      topIdleW=null;var gw=cw.getOption().geo[0]||{},zw=gw.zoom||1;
+      zoomedW=(zw>1.0001)||curW().t!=='world';applyMapTop('w');
+    },320);
   });
   cc.on('georoam',function(){
     if(armedC&&curC().t==='province'){var g2=cc.getOption().geo[0];if((g2.zoom||1.15)<=1.1501){armedC=false;cc.setOption({geo:{roam:false}});}}
     if(lblTimerC)clearTimeout(lblTimerC);lblTimerC=setTimeout(function(){lblTimerC=null;applyLabelFix(cc,document.getElementById('mapChina'));},120);
+    if(topIdleC)clearTimeout(topIdleC);topIdleC=setTimeout(function(){
+      topIdleC=null;var gc=cc.getOption().geo[0]||{},zc=gc.zoom||1.15;
+      zoomedC=(zc>1.1501)||curC().t!=='province';applyMapTop('c');
+    },320);
   });
   // UI-80：同一窗口缩放时同步注记尺寸；首次绘制已按 mapUIScale() 取值，仅系数变化才最小补丁
   // 不动 geo/坐标/下钻/容器，animation:false 避免地图轮廓走过渡动画（承 UI-74）
@@ -4210,15 +4758,15 @@ function pubPost(path,body,okMsg){
   api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
     .then(({s,d})=>{alert(s===200?(d.msg||okMsg):(d.error||'保存失败'));if(s===200)load()});
 }
-function savePublicAsk(){var b=pubPayload();if(b)pubPost('/api/admin/public/save',b,'公版参数已保存并热更新')}
-function restorePublicAsk(){if(confirm('恢复公版参数的出厂默认值？（品牌内容与设备端口配置不受影响）'))pubPost('/api/admin/public/restore',{},'公版参数已恢复默认')}
+function savePublicAsk(){var b=pubPayload();if(b)pubPost('/api/admin/public/save',b,'开源版本参数已保存并热更新')}
+function restorePublicAsk(){if(confirm('恢复开源版本参数的出厂默认值？（品牌内容与设备端口配置不受影响）'))pubPost('/api/admin/public/restore',{},'开源版本参数已恢复默认')}
 function saveCleanupAsk(){
   var g=function(id){return Number(document.getElementById(id).value)};
   pubPost('/api/admin/cleanup/save',{keep_days:{logs:g('pc_logs'),alerts:g('pc_alerts'),port_access:g('pc_port'),import_seen:g('pc_seen')},reports_keep_days:g('pc_reports')},'清理周期已保存');
 }
 function autoLocalCoord(){
   api('/api/admin/local/auto',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})
-    .then(({s,d})=>{if(s===200&&d.lon!=null){document.getElementById('pb_lon').value=d.lon;document.getElementById('pb_lat').value=d.lat;alert('已推导本地坐标：'+d.lon+', '+d.lat+'（请点「保存公版参数」生效）')}else alert((d&&d.error)||'未能自动推导，请手工填写经纬度')});
+    .then(({s,d})=>{if(s===200&&d.lon!=null){document.getElementById('pb_lon').value=d.lon;document.getElementById('pb_lat').value=d.lat;alert('已推导本地坐标：'+d.lon+', '+d.lat+'（请点「保存开源版本参数」生效）')}else alert((d&&d.error)||'未能自动推导，请手工填写经纬度')});
 }
 (function(){var _load=window.load;window.load=function(){var r=_load();api('/api/admin/info').then(({s,d})=>{if(s===200)fillPublic(d)});return r}})();
 </script>
@@ -4286,7 +4834,8 @@ LOGIN_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>登录 - __B_SYSNAME__</title>
 <style>
 *{box-sizing:border-box}body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:#f5f6f8;color:#1f2329;display:flex;min-height:100vh;align-items:flex-start;justify-content:center;padding-top:38.2vh}
-.box{background:#fff;border:1px solid #e5e6eb;border-radius:12px;padding:38px 40px;width:440px;min-height:440px;transform:translateY(-50%)}
+.box{position:relative;background:#fff;border:1px solid #e5e6eb;border-radius:12px;padding:38px 40px;width:440px;min-height:440px;transform:translateY(-50%)}
+.ver{position:absolute;top:14px;right:30px;font-size:12px;font-weight:600;letter-spacing:.3px;color:#1b7f38;background:#eaf6ee;border:none;border-radius:12px;padding:4px 11px;white-space:nowrap}
 .brand img{height:44px;width:auto;display:block}
 .sysname{font-size:23px;font-weight:600;letter-spacing:.5px;color:#1f2329;text-align:left;margin:14px 0 34px}
 .copyright{position:fixed;bottom:16px;left:0;right:0;text-align:center;font-size:12px;color:#c9cdd4}
@@ -4301,7 +4850,7 @@ input{width:100%;padding:11px 12px 11px 38px;border:1px solid #e5e6eb;border-rad
 button{width:100%;padding:13px;background:#1f2329;border:none;border-radius:8px;color:#fff;font-size:15px;font-weight:700;cursor:pointer;letter-spacing:1px;margin-top:4px}
 .err{color:#f53f3f;font-size:13px;text-align:center;min-height:18px;margin-top:2px}
 </style></head><body>
-<div class="box"><div class="brand"><img src="/login-logo.png" alt="__B_BRAND__" style="display:none" onload="this.style.display='block'" onerror="this.style.display='none'"></div><div class="sysname">__B_SYSNAME__</div>
+<div class="box"><span class="ver">__APP_VERSION__</span><div class="brand"><img src="/login-logo.png" alt="__B_BRAND__" style="display:none" onload="this.style.display='block'" onerror="this.style.display='none'"></div><div class="sysname">__B_SYSNAME__</div>
 <div class="field"><label class="flabel" for="u">用户名</label><div class="ipwrap">
 <svg class="ico" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
 <input id="u" value="guest" placeholder="账号" autocomplete="username"></div></div>
@@ -4327,6 +4876,7 @@ function go(){
 document.getElementById('u').addEventListener('keydown',e=>{if(e.key==='Enter')go()});
 document.getElementById('p').addEventListener('keydown',e=>{if(e.key==='Enter')go()});
 </script></body></html>"""
+LOGIN_PAGE = LOGIN_PAGE.replace("__APP_VERSION__", APP_VERSION)
 
 FORBIDDEN_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -4356,13 +4906,14 @@ PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 *{box-sizing:border-box}
 html{scrollbar-gutter:stable;-webkit-text-size-adjust:100%;text-size-adjust:100%}
 body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0 auto;max-width:1440px;background:#f5f6f8;color:#1f2329;padding:0 16px 16px}
-header{background:#fff;border-bottom:1px solid #e5e6eb;padding:14px 0;display:flex;justify-content:center;align-items:center;position:relative}
+header{background:#fff;border:1px solid #e5e6eb;border-top:0;border-radius:0 0 8px 8px;padding:14px 0;display:flex;justify-content:center;align-items:center;position:relative}
 .head{display:flex;flex-direction:column;align-items:center;gap:5px}
 h1{font-size:21px;font-weight:600;margin:0;letter-spacing:.5px}.meta{font-size:13px;color:#86909c}.live{color:#00a870;margin-left:12px}
 .wrap{margin:20px 0;padding:0}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
 .card{background:#fff;border:1px solid #e5e6eb;border-radius:8px;padding:16px}
 .card b{display:block;font-size:30px;font-weight:700;margin-top:6px;color:#1f2329}.card span{font-size:15px;font-weight:600;color:#1f2329}
+.card b.alert-num{color:#f53f3f}
 .tabs{display:flex;gap:8px;margin:18px 0 12px;border-bottom:1px solid #e5e6eb}
 .tabs button{border:none;border-bottom:2px solid transparent;background:none;border-radius:0;padding:11px 18px;font-size:15px;font-weight:500;color:#4e5969;display:inline-flex;align-items:center;gap:6px}
 .tabs button.on{border-bottom-color:#1677ff;color:#1677ff;font-weight:600}
@@ -4416,6 +4967,12 @@ button.st3:hover{background:#f53f3f;border-color:#f53f3f;color:#fff}
 .rgn{display:inline-block;font-size:10px;line-height:1.3;padding:1px 5px;border-radius:3px;vertical-align:baseline;position:relative;top:-2px;margin-left:4px;white-space:nowrap;color:#1f2329}
 .rgn-cn{background:#eaf6ee;border:1px solid #2f9e44}
 .rgn-out{background:#eaf1fb;border:1px solid #2f6fbf}
+.cloud-ico{display:inline-block;vertical-align:middle;margin-left:4px;line-height:0}
+.cloud-ico svg{width:16px;height:11px;fill:none;stroke:#86909c;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+/* FUNC-53 归属地显示：以 1:1 最佳态实测列宽 560px 为省略阈值，角标固定优先 */
+.loc-cell{display:inline-flex;align-items:center;gap:4px;vertical-align:middle}
+.loc-name{display:inline-block;vertical-align:bottom;max-width:560px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.loc-tags{flex:0 0 auto;display:inline-flex;align-items:center;gap:0}
 button.fbtn{min-width:78px;height:32px;padding:0 10px;text-align:center;box-sizing:border-box}
 button.fbtn.sel{background:#e8f3ff;border-color:#94bfff;color:#1677ff}
 button.fbtn.st1.sel{background:#3f6fb8;color:#fff}
@@ -4425,8 +4982,48 @@ button.opbtn{background:transparent;border-color:transparent;color:#3f6fb8;paddi
 button.opbtn.st1:hover{background:#3f6fb8;border-color:#3f6fb8;color:#fff}
 button.opbtn.st3:hover{background:#f2f3f5;border-color:#f2f3f5;color:#f53f3f}
 .cntbar{display:inline-block;min-width:22px;max-width:100%;padding:1px 7px;border-radius:3px;font-weight:400;text-align:left;white-space:nowrap;line-height:1.6}
-button.expinc{background:#e8f3ff;border-color:#94bfff;color:#1677ff}
+button.expinc,button.expbtn{background:#e8f3ff;border-color:#94bfff;color:#1677ff}
 button.expall{background:#fff7e8;border-color:#ffd591;color:#d46b08}
+tr.row{cursor:pointer}
+tr.row:hover td{background:#fafafa}
+tr.row.sel td,tr.row.sel:hover td{background:#f5f6f7}
+.modal{position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(15,23,42,.5);z-index:1000;display:none;align-items:center;justify-content:center}
+.modal-box{width:min(1080px,94vw);max-height:90vh;background:#fff;border-radius:12px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 16px 48px rgba(0,0,0,.3)}
+.modal-hd{display:flex;align-items:center;justify-content:space-between;padding:13px 18px;border-bottom:1px solid #e5e6eb;font-size:16px;font-weight:700;color:#1f2329}
+.modal-hd button{border:0;background:none;font-size:24px;color:#86909c;cursor:pointer;line-height:1;padding:0 4px}
+.modal-hd button:hover{color:#1f2329}
+.modal-bd{padding:6px 16px 16px;overflow:auto;flex:1;min-height:0}
+/* v2.5.1 UI：导出弹窗按外网真实最长行（3 端口 + Cloudflare，798px 文字宽）与 7 行预览定尺 890×690，一屏完整显示无纵横滚动；仅非 1:1 小窗口才触发滚动，scrollbar-gutter:stable 预留槽防二次缩放 */
+.exp-box{width:min(890px,96vw);height:min(690px,92vh);max-height:92vh}
+.exp-box .modal-hd{padding:14px 20px;font-size:17px;font-weight:600}
+.exp-box .modal-bd{padding:6px 20px 12px;overflow:auto;flex:1;min-height:0;scrollbar-gutter:stable;scrollbar-width:thin;scrollbar-color:#c9cdd4 #f0f0f0}
+.exp-box .modal-ft{padding:10px 20px;font-size:13px}
+.exp-grp{margin:8px 0 10px}
+.exp-lb{font-size:15px;color:#1f2329;font-weight:600;margin-bottom:5px}
+.exp-opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px}
+.exp-opt{border:1px solid #e5e6eb;border-radius:6px;padding:9px 12px;cursor:pointer;background:#fff;transition:background .12s,border-color .12s}
+.exp-opt:hover{background:#fafafa}
+.exp-opt.on{border-color:#94bfff;background:#f4f9ff}
+.exp-opt b{display:block;font-size:15px;color:#1f2329;font-weight:600}
+.exp-opt span{display:block;font-size:13px;color:#86909c;font-weight:400;margin-top:2px}
+.exp-sub{margin:8px 0}
+.exp-switch{display:flex;flex-wrap:wrap;gap:8px 24px;font-size:13px;color:#1f2329}
+.exp-switch label{display:inline-flex;align-items:baseline;gap:7px;cursor:pointer}
+.exp-switch b{font-size:15px;font-weight:600;color:#1f2329}
+.exp-switch span{font-size:13px;font-weight:400;color:#86909c}
+#expRuleBox{background:#fdf1e2;border:1px solid #ecc79c;border-radius:6px;padding:10px 14px;margin:10px 0}
+#expRuleBox .exp-lb{color:#8a541c;font-weight:700;margin-bottom:4px}
+.exp-rules{margin:0;padding-left:20px;font-size:13px;font-weight:400;color:#8a541c;line-height:1.7}
+.exp-rules b{font-size:13px;font-weight:600;color:#8a541c}
+.exp-prev{height:176px;display:flex;flex-direction:column;margin-top:6px;flex:none}
+.exp-prev-hd{display:flex;justify-content:space-between;align-items:center;font-size:15px;color:#1f2329;font-weight:600;margin-bottom:4px}
+.exp-prev-hd span{color:#86909c;font-weight:400}
+.exp-prev pre{margin:0;flex:1;min-height:0;background:#f7f8fa;border:1px solid #e5e6eb;border-radius:6px;padding:8px 10px;font:12px/1.6 Consolas,"Courier New",monospace;color:#1f2329;overflow:auto;white-space:pre;scrollbar-gutter:stable}
+.modal-ft{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 16px;border-top:1px solid #e5e6eb;font-size:12px;color:#86909c;flex:0 0 auto}
+.modal-ft .btns{display:flex;gap:8px;margin:0}
+.modal-ft button.primary{background:#1677ff;border-color:#1677ff;color:#fff}
+.modal-ft button.primary:hover{background:#0958d9;border-color:#0958d9;color:#fff}
+@media(max-width:560px){.exp-opt{padding:7px 8px}.modal-ft{align-items:stretch}.modal-ft .btns{width:100%;justify-content:flex-end}}
 input.dt{padding:5px 8px;border:1px solid #e5e6eb;border-radius:6px;font-size:13px}
 .empty{padding:36px;text-align:center;color:#86909c}
 .hide{display:none}.scroll{overflow-x:auto;overflow-y:visible;scrollbar-width:none;-ms-overflow-style:none}
@@ -4557,8 +5154,7 @@ __NAV_HTML__
 <button class="fbtn" data-bregion="国内">国内</button>
 <button class="fbtn" data-bregion="国外">国外</button></span>
 <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
-<button class="expinc" onclick="exp('inc')" title="只导出未排除且未导出的 IP，完成后自动标记为已导出；已排除的不导出。">导出 IP<span class="expnote">（仅未导出）</span></button>
-<button class="expall" onclick="exp('all')" title="把未排除的 IP 全部重导一遍（含已导出），不改动标记；已排除的不导出。">全部导出<span class="expnote">（含已导出）</span></button>
+<button class="expbtn" id="expOpen" onclick="openExp()" title="选择导出范围与格式">导出 ▾</button>
 <span class="filter-sep"></span>
 <span class="topic-name">最低命中</span><input id="minhits" type="number" min="1" value="1" style="width:64px;padding:5px 8px;border:1px solid #e5e6eb;border-radius:6px">
 <button id="applymin">应用</button></span>
@@ -4571,6 +5167,33 @@ __NAV_HTML__
 </div>
 </div>
 <div style="position:fixed;left:50%;transform:translateX(-50%);bottom:0;z-index:30;width:min(1440px,100%);text-align:center;font-size:12px;color:#86909c;padding:8px 0;line-height:1.6;background:#f5f6f8;border-top:1px solid #e5e6eb" class="page-copyright"></div>
+<div class="modal" id="expModal">
+<div class="modal-box exp-box">
+<div class="modal-hd"><span>导出截获名单</span><button onclick="closeExp()" title="关闭">×</button></div>
+<div class="modal-bd">
+<div class="exp-grp"><div class="exp-lb">导出范围</div><div class="exp-opts">
+<label class="exp-opt on" data-scope="inc"><input type="radio" name="expScope" value="inc" checked style="display:none"><b>仅未导出</b><span>导出后自动标记为已导出</span></label>
+<label class="exp-opt" data-scope="all"><input type="radio" name="expScope" value="all" style="display:none"><b>全部导出</b><span>含已导出，不改标记</span></label>
+</div></div>
+<div class="exp-grp"><div class="exp-lb">导出格式</div><div class="exp-opts">
+<label class="exp-opt on" data-fmt="plain"><input type="radio" name="expFmt" value="plain" checked style="display:none"><b>纯 IP 列表</b><span>单个 IP 一对一输出</span></label>
+<label class="exp-opt" data-fmt="cidr"><input type="radio" name="expFmt" value="cidr" style="display:none"><b>泛子网段拦截列表</b><span>仅泛化至对应IP段/24子网</span></label>
+<label class="exp-opt" data-fmt="ros"><input type="radio" name="expFmt" value="ros" style="display:none"><b>RouterOS 拦截黑名单脚本</b><span>生成 .rsc 防火墙 Block_lists 命令</span></label>
+</div></div>
+<div class="exp-sub hide" id="expRosBox"><div class="exp-lb">脚本输出方式</div><div class="exp-switch">
+<label><input type="radio" name="expRosMode" value="ip" checked><b>纯 IP</b><span>单个 IP = 单条记录</span></label>
+<label><input type="radio" name="expRosMode" value="range"><b>泛子网</b><span>按泛化原则输出 /24 段</span></label>
+</div></div>
+<div class="exp-sub hide" id="expRuleBox"><div class="exp-lb">⚠ 泛化原则</div><ol class="exp-rules">
+<li><b>默认 /24</b>：泛子网出口只输出 /24 段，不放 /32。</li>
+<li><b>国外</b>：只要命中即按 /24 泛化，单 IP 单次同样 /24。</li>
+<li><b>国内</b>：命中多次（≥2 次）按 /24；仅单次命中不进泛子网列表（单点封禁走纯 IP 出口）。</li>
+<li><b>更大范围（/16 等）</b>不做自动升级，由用户按导出列表自行判断处理。</li>
+</ol></div>
+<div class="exp-prev"><div class="exp-prev-hd"><b>输出预览</b><span id="expMeta"></span></div><pre id="expPreview"></pre></div>
+</div>
+<div class="modal-ft"><span id="expHint"></span><span class="btns"><button onclick="closeExp()">取消</button><button class="primary" onclick="confirmExp()">确认导出</button></span></div>
+</div></div>
 <script>
 Array.prototype.forEach.call(document.querySelectorAll('.page-copyright'),function(el){el.textContent=__B_COPYRIGHT_JS__;});
 let tab='a', filter='open', bfilter='all', bregion='all', minhits=1, blacklist=[], MODE='', devices=__BOOT_DEVICES__, pfilter='all', portsCache=[], brange='all', bstart='', bend='';
@@ -4623,22 +5246,22 @@ function renderAlerts(items){
  const list=filter==='open'?items.filter(x=>x.status==='open'):items;
  const rows=document.getElementById('rows');
  if(!list.length){rows.innerHTML='<tr><td colspan="6" class="empty">暂无告警</td></tr>';return}
- rows.innerHTML=list.map(x=>`<tr><td>${x.status==='open'?`<button class="ackbtn" onclick="ack(${x.id})">确认</button>`:'<button class="ackbtn" disabled>已确认</button>'}</td><td>${esc(x.time)}</td><td>${sevTag(x)}</td>
+ rows.innerHTML=list.map(x=>`<tr class="row"><td>${x.status==='open'?`<button class="ackbtn" onclick="ack(${x.id})">确认</button>`:'<button class="ackbtn" disabled>已确认</button>'}</td><td>${esc(x.time)}</td><td>${sevTag(x)}</td>
  <td>${esc(x.router)}</td><td class="rulecell">${esc(x.rule)}</td><td class="msgcell" title="${esc(x.msg)}">${esc(x.msg)}</td></tr>`).join('');
 }
 function renderEvents(items){
  const rows=document.getElementById('vrows');
  if(!items.length){rows.innerHTML='<tr><td colspan="5" class="empty">暂无事件</td></tr>';return}
- rows.innerHTML=items.map(x=>`<tr><td>${esc(x.time)}</td><td>${sevTag(x)}</td>
+ rows.innerHTML=items.map(x=>`<tr class="row"><td>${esc(x.time)}</td><td>${sevTag(x)}</td>
  <td>${esc(x.router)}</td><td class="rulecell">${esc(x.rule)}</td><td class="msgcell" title="${esc(x.msg)}">${esc(x.msg)}</td></tr>`).join('');
 }
 function renderPorts(items){
  const rows=document.getElementById('prows');
  const list=pfilter==='all'?items:items.filter(x=>String(x.hit_port)===pfilter);
  if(!list.length){rows.innerHTML='<tr><td colspan="10" class="empty">暂无端口访问</td></tr>';return}
- rows.innerHTML=list.map(x=>`<tr><td>${esc(x.time)}</td><td>${esc(x.router)}</td><td>${esc(x.action)}</td>
- <td>${esc(x.proto)}</td><td>${esc(x.src_ip)}:${esc(x.src_port)}</td><td>${esc(x.dst_ip)}:${esc(x.dst_port)}</td>
- <td><span class="hp">${esc(x.hit_port)}</span></td><td>${esc(x.external_ip)||'-'}</td><td>${esc(x.location)}</td>
+ rows.innerHTML=list.map(x=>`<tr class="row"><td>${esc(x.time)}</td><td>${esc(x.router)}</td><td>${esc(x.action)}</td>
+ <td>${esc(x.proto)}</td><td>${esc(x.src_ip)}${esc(x.src_port)?':'+esc(x.src_port):''}</td><td>${esc(x.dst_ip)}${esc(x.dst_port)?':'+esc(x.dst_port):''}</td>
+ <td><span class="hp">${esc(x.hit_port)}</span></td><td>${esc(x.external_ip)||'-'}</td><td><span class="loc-name" title="${esc(x.location)}">${esc(x.location)}</span></td>
  <td>${esc(x.mac)}</td></tr>`).join('');
 }
 function drawPortBar(ps){
@@ -4661,7 +5284,7 @@ function renderExternal(items){
  const rows=document.getElementById('erows');
  if(!items.length){rows.innerHTML='<tr><td colspan="6" class="empty">暂无外部地址</td></tr>';return}
  const lv=cntLevels(items);
- rows.innerHTML=items.map(x=>`<tr><td>${esc(x.external_ip)}</td><td>${esc(x.location)}</td>
+ rows.innerHTML=items.map(x=>`<tr class="row"><td>${esc(x.external_ip)}</td><td><span class="loc-name" title="${esc(x.location)}">${esc(x.location)}</span></td>
  <td>${cntBar(x.cnt,lv)}</td><td><span class="hp">${esc(x.ports)}</span></td><td>${esc(x.routers)}</td>
  <td>${esc(x.last_time)}</td></tr>`).join('');
 }
@@ -4681,7 +5304,8 @@ function renderBlacklist(items){
   else if(x.status==='已导出')op=`<button class="opbtn st1" title="标记为①待导出" onclick="mark('${esc(x.ip)}','unexport')">①</button> <button class="opbtn st3" title="设为③已排除" onclick="mark('${esc(x.ip)}','exclude')">③</button>`;
   else op=`<button class="opbtn st3" title="设为③已排除" onclick="mark('${esc(x.ip)}','exclude')">③</button>`;
   var rtag=x.region==='国内'?'<span class="rgn rgn-cn">国内</span>':(x.region==='国外'?'<span class="rgn rgn-out">国外</span>':'');
-  return `<tr class="bl bl-${cls}"><td>${op}</td><td>${esc(x.ip)}</td><td>${esc(x.location)}${rtag}</td>
+  var ctag=x.cloud?`<span class="cloud-ico" title="${esc(x.cloud)}"><svg viewBox="0 0 28 20" aria-hidden="true"><path d="M19.6 5.2C19.2 3.2 16.6 2.0 13.2 2.0C9.4 2.0 7.0 4.8 7.0 8.2C7.0 8.6 6.8 8.9 6.4 8.9H5.6C2.8 8.9 1.0 10.7 1.0 12.9C1.0 15.5 3.6 17.9 7.5 17.9C13.0 18.2 19.0 18.0 23.8 17.6C26.0 17.2 27.2 15.0 26.8 12.4C26.4 9.4 24.2 7.6 21.6 7.8C19.0 8.0 17.4 9.6 16.8 11.6"/></svg></span>`:'';
+  return `<tr class="bl bl-${cls} row"><td>${op}</td><td>${esc(x.ip)}</td><td><span class="loc-cell"><span class="loc-name" title="${esc(x.location)}">${esc(x.location)}</span><span class="loc-tags">${rtag}${ctag}</span></span></td>
  <td>${cntBar(x.cnt,lv)}</td><td><span class="hp">${esc(x.ports)}</span></td><td>${esc(x.routers)}</td>
  <td>${esc(x.last_time)}</td><td><span class="tag ${cls}">${x.status}</span></td></tr>`;
  }).join('');
@@ -4698,16 +5322,24 @@ function renderDevices(){
  }).join('');
 }
 function loadDevices(){fetch('/api/devices').then(r=>r.json()).then(d=>{if(d&&d.length){devices=d;renderDevices()}}).catch(()=>{})}
+var _LOAD_TIMER=null,_LOAD_CTRL=null,_LOAD_TO=null,_LOAD_QUEUED=false;
+function scheduleLoad(){if(_LOAD_TIMER)clearTimeout(_LOAD_TIMER);_LOAD_TIMER=setTimeout(function(){_LOAD_TIMER=null;load()},250)}
 function load(){
+ if(_LOAD_CTRL){_LOAD_QUEUED=true;return}
+ if(_LOAD_TIMER){clearTimeout(_LOAD_TIMER);_LOAD_TIMER=null}
+ var _ctrl=new AbortController();_LOAD_CTRL=_ctrl;
+ _LOAD_TO=setTimeout(function(){try{_ctrl.abort()}catch(e){}},8000);
+ var _opt={signal:_ctrl.signal};
  Promise.all([
-  fetch('/api/alerts?need=1').then(r=>r.json()),
-  fetch('/api/alerts?need=0').then(r=>r.json()),
-  fetch('/api/ports').then(r=>r.json()),
-  fetch('/api/external').then(r=>r.json()),
-  fetch('/api/blocklist?min='+minhits+'&start='+encodeURIComponent(bstart)+'&end='+encodeURIComponent(bend)).then(r=>r.json()),
-  fetch('/api/blocklist').then(r=>r.json())
+  fetch('/api/alerts?need=1',_opt).then(r=>r.json()),
+  fetch('/api/alerts?need=0',_opt).then(r=>r.json()),
+  fetch('/api/ports',_opt).then(r=>r.json()),
+  fetch('/api/external',_opt).then(r=>r.json()),
+  fetch('/api/blocklist?min='+minhits+'&start='+encodeURIComponent(bstart)+'&end='+encodeURIComponent(bend),_opt).then(r=>r.json()),
+  fetch('/api/blocklist',_opt).then(r=>r.json())
  ]).then(([alerts,events,ports,ext,bl,blAll])=>{
-  document.getElementById('c1').textContent=alerts.filter(x=>x.status==='open').length;
+  var openN=alerts.filter(x=>x.status==='open').length,c1El=document.getElementById('c1');
+  c1El.textContent=openN;c1El.classList.toggle('alert-num',openN>0);
   document.getElementById('c2').textContent=alerts.length+events.length;
   document.getElementById('c3').textContent=ports.length;
   document.getElementById('c4').textContent=ext.length;
@@ -4733,16 +5365,58 @@ function load(){
   setRing('bs3',n3,totalAll);
   const r=rangeOf(brange);
   document.getElementById('brange').textContent='当前范围：'+(brange==='custom'?(bstart+' ~ '+bend):r.label)+'（命中次数按该时段重新统计；排除/导出为 IP 全局标记）';
-  document.getElementById('tip').textContent='增量导出：只导出未排除且未导出的 IP，完成后自动标记为已导出；全部导出会把未排除的 IP 全部重导一遍（含已导出），不改动标记。已排除的两种模式都不导出。';
+  document.getElementById('tip').textContent='';
   if(tab==='a')renderAlerts(applyDir('a',alerts));
   if(tab==='v')renderEvents(applyDir('v',events));
   if(tab==='p')renderPorts(applyDir('p',ports));
   if(tab==='e')renderExternal(applyDir('e',ext));
   if(tab==='b')renderBlacklist(applyDir('b',bl));
+ }).catch(function(){}).finally(function(){
+  clearTimeout(_LOAD_TO);
+  if(_LOAD_CTRL===_ctrl)_LOAD_CTRL=null;
+  if(_LOAD_QUEUED){_LOAD_QUEUED=false;scheduleLoad()}
  });
 }
 function mark(ip,action){fetch('/api/blocklist/status?ip='+encodeURIComponent(ip)+'&action='+encodeURIComponent(action),{method:'POST'}).then(load)}
-function exp(mode){fetch('/api/blocklist/export?min='+minhits+'&start='+encodeURIComponent(bstart)+'&end='+encodeURIComponent(bend)+'&mode='+mode).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.blob().then(function(b){var u=URL.createObjectURL(b);var a=document.createElement('a');a.href=u;a.download='ip-list.txt';document.body.appendChild(a);a.click();document.body.removeChild(a);setTimeout(function(){URL.revokeObjectURL(u)},1500);load();})}).catch(function(e){alert('导出失败：'+e.message)})}
+var expScope='inc', expFmt='plain', expRosMode='ip';
+function expParams(){return 'min='+minhits+'&start='+encodeURIComponent(bstart)+'&end='+encodeURIComponent(bend)+'&mode='+expScope+'&fmt='+expFmt+'&rosmode='+expRosMode}
+function openExp(){document.getElementById('expModal').style.display='flex';updateExp()}
+function closeExp(){document.getElementById('expModal').style.display='none'}
+function updateExp(){
+ document.querySelectorAll('#expModal .exp-opt').forEach(function(el){
+  var key=el.dataset.scope?'scope':'fmt', val=key==='scope'?expScope:expFmt;
+  el.classList.toggle('on', el.dataset[key]===val);
+ });
+ var isRange=(expFmt==='cidr'||(expFmt==='ros'&&expRosMode==='range'));
+ document.getElementById('expRosBox').classList.toggle('hide', expFmt!=='ros');
+ document.getElementById('expRuleBox').classList.toggle('hide', !isRange);
+ document.getElementById('expHint').textContent=expScope==='inc'?'导出后自动标记对应 IP 为「已导出」。':'全部导出不改标记。';
+ document.getElementById('expPreview').textContent='加载预览…';
+ fetch('/api/blocklist/preview?'+expParams()).then(function(r){return r.json()}).then(function(d){
+  document.getElementById('expPreview').textContent=d.sample||'(无符合条件的记录)';
+  document.getElementById('expMeta').textContent=d.lines+' 条';
+ }).catch(function(){document.getElementById('expPreview').textContent='预览加载失败'});
+}
+function confirmExp(){
+ fetch('/api/blocklist/export?'+expParams()).then(function(r){
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  var cd=r.headers.get('Content-Disposition')||'', m=cd.match(/filename="([^"]+)"/);
+  var fn=m?m[1]:(expFmt==='ros'?'Block_lists.rsc':(expFmt==='cidr'?'cidr-blocklist.txt':'ip-list.txt'));
+  return r.blob().then(function(b){var u=URL.createObjectURL(b);var a=document.createElement('a');
+   a.href=u;a.download=fn;document.body.appendChild(a);a.click();document.body.removeChild(a);
+   setTimeout(function(){URL.revokeObjectURL(u)},1500);});
+ }).then(function(){closeExp();load()}).catch(function(e){alert('导出失败：'+e.message)});
+}
+document.querySelectorAll('#expModal input[name="expScope"]').forEach(function(el){el.onchange=function(){expScope=el.value;updateExp()}});
+document.querySelectorAll('#expModal input[name="expFmt"]').forEach(function(el){el.onchange=function(){expFmt=el.value;updateExp()}});
+document.querySelectorAll('#expModal input[name="expRosMode"]').forEach(function(el){el.onchange=function(){expRosMode=el.value;updateExp()}});
+document.getElementById('expModal').onclick=function(e){if(e.target.id==='expModal')closeExp()};
+document.addEventListener('click',function(e){
+ var tr=e.target&&e.target.closest?e.target.closest('tr.row'):null;
+ if(!tr||!tr.parentElement)return;
+ tr.parentElement.querySelectorAll('tr.row.sel').forEach(function(x){if(x!==tr)x.classList.remove('sel')});
+ tr.classList.add('sel');
+});
 document.getElementById('applymin').onclick=()=>{minhits=Math.max(1,parseInt(document.getElementById('minhits').value)||1);load()};
 document.querySelectorAll('button[data-br]').forEach(b=>b.onclick=()=>{
  brange=b.dataset.br;const r=rangeOf(brange);bstart=r.s;bend=r.e;
@@ -4776,10 +5450,10 @@ loadDevices();
 load();
 const es=new EventSource('/api/stream');
 es.addEventListener('device',e=>{try{devices=JSON.parse(e.data).devices||[];renderDevices()}catch(x){}});
-es.addEventListener('alert',()=>load());
-es.addEventListener('event',()=>load());
-es.addEventListener('ports',()=>load());
-es.onmessage=()=>load();
+es.addEventListener('alert',scheduleLoad);
+es.addEventListener('event',scheduleLoad);
+es.addEventListener('ports',scheduleLoad);
+es.onmessage=scheduleLoad;
 es.onopen=()=>document.getElementById('live').textContent='● 实时连接中';
 es.onerror=()=>document.getElementById('live').textContent='○ 连接断开，正在重连';
 function setupTopScroll(){
@@ -4816,13 +5490,14 @@ ADMIN_PAGE = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 
 *{box-sizing:border-box}
 html{scrollbar-gutter:stable}
-body{font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;margin:0 auto;max-width:1440px;background:#f5f6f8;color:#1f2329;padding:0 16px 46px;font-size:13px}
+body{font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;margin:0 auto;max-width:1440px;background:#f5f6f8;color:#1f2329;padding:0 16px max(46px,calc(100vh - 200px));font-size:13px}
 /* 演示条：仅预览用，不属于后台页面 */
 header{background:#fff;border-bottom:1px solid #e5e6eb;padding:14px 0;display:flex;justify-content:space-between;align-items:center}
 h1{font-size:20px;font-weight:600;margin:0}.hd{font-size:13px;color:#86909c}
 a{color:#1f2329;text-decoration:underline;text-underline-offset:2px}
 .wrap{margin:20px 0;padding:0}
-.panel{background:#fff;border:1px solid #e5e6eb;border-radius:8px;padding:18px 20px;margin-bottom:16px}
+/* v2.5.1 UI：20px 段间距把上一板块下圆角压进 56px 顶栏，scroll-margin-top:72px 使目标板块停在顶栏下 16px 净距处 */
+.panel{background:#fff;border:1px solid #e5e6eb;border-radius:8px;padding:18px 20px;margin-bottom:20px;scroll-margin-top:72px}
 h2{font-size:17px;font-weight:600;margin:0 0 4px;display:flex;align-items:center;gap:9px;color:#1f2329}
 h2 svg{flex:none;stroke:#4e5969}
 .desc{font-size:13px;color:#86909c;margin:0 0 14px;line-height:1.6}
@@ -4951,6 +5626,9 @@ details.adv .adv-body{padding:0 14px 14px}
 @media(max-width:860px){.acc-grid{grid-template-columns:1fr}}
 .banner{background:#fdf1e2;border:1px solid #ecc79c;color:#8a541c;border-radius:6px;padding:10px 14px;font-size:13px;margin-bottom:16px}
 .page-copyright{position:fixed;left:50%;transform:translateX(-50%);bottom:0;z-index:30;width:min(1440px,100%);text-align:center;font-size:12px;color:#86909c;padding:8px 0;line-height:1.6;background:#f5f6f8;border-top:1px solid #e5e6eb}
+tr.row{cursor:pointer}
+tr.row:hover td{background:#fafafa}
+tr.row.sel td,tr.row.sel:hover td{background:#f5f6f7}
 /* 生产必需：二次认证与清除确认遮罩、横向滑轨（预览省略） */
 #clearMask{z-index:110}
 .mask{position:fixed;top:0;right:0;bottom:0;left:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:99}
@@ -4963,6 +5641,23 @@ details.adv .adv-body{padding:0 14px 14px}
 .hscroll{overflow-x:auto;overflow-y:hidden;height:12px;margin:0 0 2px;scrollbar-width:thin;scrollbar-color:#c9cdd4 #f0f0f0}
 .hscroll::-webkit-scrollbar{height:8px}.hscroll::-webkit-scrollbar-thumb{background:#c9cdd4;border-radius:4px}.hscroll::-webkit-scrollbar-track{background:#f0f0f0;border-radius:4px}
 .hscroll-in{height:1px}
+/* v2.5.0 后台原快捷导航块：与前两页 header 实测 76px 逐像素等高（上 23 + 图标条目 30 + 下 22 + 下边线 1），上无缝下收口，图标块内上下左右精确居中，下留 20px 不粘连 */
+.quicknav{background:#fff;border:1px solid #e5e6eb;border-top:0;border-radius:0 0 8px 8px;padding:23px 10px 22px;width:100%;margin:-20px 0 20px;display:flex;align-items:center;gap:6px}
+.qn-track{flex:1;min-width:0;display:flex;align-items:center;overflow-x:auto;overflow-y:hidden;scroll-behavior:smooth;scrollbar-width:none;padding:0}
+.qn-track::-webkit-scrollbar{display:none}
+.qn-inner{display:flex;align-items:center;justify-content:center;gap:4px;width:max-content;flex:none;margin:0 auto}
+.qn-item{flex:0 0 auto;height:30px;display:inline-flex;align-items:center;justify-content:center;gap:0;padding:0 13px;border-radius:7px;cursor:pointer;transition:background-color .14s ease,gap .18s ease,border-color .14s ease;border:1px solid transparent;white-space:nowrap}
+.qn-ico{width:20px;height:20px;stroke:#4e5969;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;transition:transform .16s ease,stroke .16s ease;flex:none}
+.qn-name{font-size:12px;color:#4e5969;line-height:1.3;white-space:nowrap;max-width:0;opacity:0;overflow:hidden;transition:max-width .18s ease,opacity .14s ease,color .14s ease}
+.qn-item:hover{background:#fafafa;border-color:transparent;gap:10px}
+.qn-item:hover .qn-ico{transform:scale(1.28);stroke:#1f2329}
+.qn-item:hover .qn-name{max-width:180px;opacity:1;color:#1f2329}
+.qn-item.on{background:#f2f3f5;border-color:transparent}
+.qn-arrow{flex:0 0 26px;width:26px;height:30px;padding:0;border:1px solid #e5e6eb;border-radius:6px;background:#fff;color:#4e5969;display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:15px;box-shadow:0 1px 4px rgba(0,0,0,.08);visibility:hidden}
+button.qn-arrow:hover{background:#f2f3f5;color:#1f2329;border-color:#e5e6eb}
+.quicknav.has-scroll .qn-arrow.show{visibility:visible}
+.panel.qn-flash{animation:qnFlash 1s ease}
+@keyframes qnFlash{0%{border-color:#1677ff;box-shadow:0 0 0 2px #e8f3ff}100%{border-color:#e5e6eb;box-shadow:none}}
 __NAV_CSS__
 </style></head><body>
 __NAV_HTML__
@@ -4984,9 +5679,14 @@ __NAV_HTML__
 </div>
 </div></div>
 <div class="wrap" id="main" style="display:none">
+<div class="quicknav" id="quicknav">
+<button class="qn-arrow l" id="qnArrowL" onclick="qnScroll(-1)" aria-label="向左">‹</button>
+<div class="qn-track" id="qnTrack"><div class="qn-inner" id="qnInner"></div></div>
+<button class="qn-arrow r" id="qnArrowR" onclick="qnScroll(1)" aria-label="向右">›</button>
+</div>
 <div class="banner" id="defpw" style="display:none">⚠ 管理员或 root 仍在使用与账号名相同的默认密码，请在下方「账号与密码」中尽快修改。</div>
 <div class="panel">
-<h2><svg class="ico" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="14" rx="2"/><path d="M8 21h8M12 17v4M7 11l3-3 2 2 4-4"/></svg>顶部状态总览</h2>
+<h2><svg class="ico" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="14" rx="2"/><path d="M8 21h8M12 17v4M7 11l3-3 2 2 4-4"/></svg>状态总览</h2>
 <div class="kpi">
 <div class="item lv-plain"><span class="lv">常规</span><b>服务状态</b><div class="v" id="ov_svc">-</div><div class="s" id="ov_svc_s">-</div></div>
 <div class="item lv-plain"><span class="lv">常规</span><b>日志库</b><div class="v" id="ov_db">-</div><div class="s" id="ov_db_s">-</div></div>
@@ -5057,7 +5757,7 @@ __NAV_HTML__
 <div class="btns"><button id="btnCfgRaw" disabled title="配置内容未改动，无需保存" onclick="saveCfgRaw()">保存配置</button><label class="file" onclick="downloadCfg()">导出 config.json</label></div>
 </div></details>
 
-<div class="item neutral unit" style="margin-top:12px"><b>公版参数（仅 root · 可调技术变量）</b>
+<div class="item neutral unit" style="margin-top:12px"><b>开源版本参数（仅 root · 可调技术变量）</b>
 <div class="num">品牌名称、Logo、版权等展示内容请在页面「编辑界面」就地修改；此处仅调整技术参数与阈值。保存前自动备份，支持恢复默认。</div>
 <div class="cfg-form">
 <div class="cfg-field"><label for="pb_lon">自身点位经度</label><input id="pb_lon" type="number" step="0.0001" placeholder="留空=不显示本地蓝点"><small>-180 ~ 180，对应地图 location 点</small></div>
@@ -5072,7 +5772,7 @@ __NAV_HTML__
 <div class="cfg-field"><label for="pb_rdir">报告输出目录（留空=程序目录/reports）</label><input id="pb_rdir" placeholder="相对或绝对路径"><small>改后下次生成报告生效</small></div>
 <div class="cfg-field"><label for="pb_rpre">报告文件名前缀（可选）</label><input id="pb_rpre" placeholder="留空=无前缀"><small>仅中文/字母/数字/下划线/连字符</small></div>
 </div>
-<div class="btns"><button onclick="savePublicAsk()">保存公版参数</button><button onclick="restorePublicAsk()">恢复公版默认</button><button onclick="autoLocalCoord()">按出口 IP 推导本地坐标</button></div>
+<div class="btns"><button onclick="savePublicAsk()">保存开源版本参数</button><button onclick="restorePublicAsk()">恢复开源版本默认</button><button onclick="autoLocalCoord()">按出口 IP 推导本地坐标</button></div>
 </div>
 <div class="item neutral unit" style="margin-top:12px"><b>数据清理周期（data_cleanup_config.json）</b>
 <div class="num">保留最近 N 天数据，更早自动删除；修改后无需重启，计划任务每次运行读取本文件。</div>
@@ -5090,7 +5790,7 @@ __NAV_HTML__
 
 <div class="panel">
 <h2><svg class="ico" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></svg>部署自检与归属地增强</h2>
-<p class="desc">公版部署自检与本地数据增强，均仅 root 可操作。检测与修复按脚本自身目录自动定位，不写死盘符；归属地在线增强仅在显式点击时联网，结果固化到本地，离线后对已补 IP 生效。</p>
+<p class="desc">开源版本部署自检与本地数据增强，均仅 root 可操作。检测与修复按脚本自身目录自动定位，不写死盘符；归属地在线增强仅在显式点击时联网，结果固化到本地，离线后对已补 IP 生效。</p>
 <div class="grid">
 <div class="item lv-info"><span class="lv">常规级</span><b>计划任务与防火墙自检</b>
 <div class="num" id="ops_check">点击「检测」查看当前状态</div>
@@ -5125,13 +5825,14 @@ __NAV_HTML__
 
 <div class="panel">
 <h2><svg class="ico" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>数据库备份与恢复</h2>
-<p class="desc">支持一键全量备份/恢复（zip，含 4 项资源 + 4 份配置）与四项资源独立导出/恢复。db / users 与 xdb / cache / 配置恢复前均自动生成 <code>*.pre-restore-*</code> 备份；若数据库被定时任务或其他程序占用，将自动中止并回滚，现有数据不变。恢复需再次输入 root 密码确认。</p>
+<p class="desc">支持一键全量备份/恢复（zip，含 5 项资源 + 4 份配置）与五项资源独立导出/恢复。db / users 与 xdb / cache / cloud / 配置恢复前均自动生成 <code>*.pre-restore-*</code> 备份；若数据库被定时任务或其他程序占用，将自动中止并回滚，现有数据不变。恢复需再次输入 root 密码确认。</p>
 <div class="grid">
-<div class="item lv-high"><span class="lv">高危级</span><b>全量备份 / 全量恢复（zip）</b><div class="num" id="bk_full">含 4 项资源 + 4 份配置；恢复前逐项快照，失败自动回滚</div>
+<div class="item lv-high"><span class="lv">高危级</span><b>全量备份 / 全量恢复（zip）</b><div class="num" id="bk_full">含 5 项资源 + 4 份配置；恢复前逐项快照，失败自动回滚</div>
 <div class="btns"><button onclick="exportOne('full')">立即备份</button><label class="file">选 .zip<input type="file" accept=".zip" style="display:none" onchange="pick(this,'db_zip')"></label><button id="btn_db_zip" onclick="restoreOne('db_zip')" disabled title="请先选择 .zip 文件">全量恢复</button></div></div>
 <div class="item lv-high"><span class="lv">高危级</span><b>日志库</b><div class="num" id="bk_db">alerts.db</div><div class="btns"><button onclick="exportOne('db')">导出</button><label class="file">恢复<input type="file" accept=".db" style="display:none" onchange="pick(this,'db')"></label><button id="btn_db" onclick="restoreOne('db')" disabled title="请先选择要恢复的文件">确认</button></div></div>
 <div class="item lv-high"><span class="lv">高危级</span><b>IP 资源库</b><div class="num" id="bk_xdb">ip2region.xdb</div><div class="btns"><button onclick="exportOne('xdb')">导出</button><label class="file">恢复<input type="file" accept=".xdb" style="display:none" onchange="pick(this,'xdb')"></label><button id="btn_xdb" onclick="restoreOne('xdb')" disabled title="请先选择要恢复的文件">确认</button></div></div>
 <div class="item lv-high"><span class="lv">高危级</span><b>归属地缓存</b><div class="num" id="bk_cache">iploc_cache.json</div><div class="btns"><button onclick="exportOne('cache')">导出</button><label class="file">恢复<input type="file" accept=".json" style="display:none" onchange="pick(this,'cache')"></label><button id="btn_cache" onclick="restoreOne('cache')" disabled title="请先选择要恢复的文件">确认</button></div></div>
+<div class="item lv-high"><span class="lv">高危级</span><b>云商段库</b><div class="num" id="bk_cloud">cloud_ranges.json</div><div class="btns"><button onclick="exportOne('cloud')">导出</button><label class="file">恢复<input type="file" accept=".json" style="display:none" onchange="pick(this,'cloud')"></label><button id="btn_cloud" onclick="restoreOne('cloud')" disabled title="请先选择要恢复的文件">确认</button></div></div>
 <div class="item lv-high"><span class="lv">高危级</span><b>用户库</b><div class="num" id="bk_users">users.db</div><div class="btns"><button onclick="exportOne('users')">导出</button><label class="file">恢复<input type="file" accept=".db" style="display:none" onchange="pick(this,'users')"></label><button id="btn_users" onclick="restoreOne('users')" disabled title="请先选择要恢复的文件">确认</button></div></div>
 </div>
 <div class="hd" id="fname" style="margin-top:10px"></div>
@@ -5139,11 +5840,11 @@ __NAV_HTML__
 
 <div class="panel">
 <h2><svg class="ico" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>历史日志导入</h2>
-<p class="desc">流程：在 RouterOS 导出明文日志为 .txt → 选择文件 → 点击「开始导入」→ 系统自动跳过文件头、归一化时间、拆分 topic 与级别，把日志与端口访问混入现有页面按时间显示。日志中的设备名不存在，统一标注为「__B_DEVICE__」。</p>
-<p class="desc" style="color:#8a541c;background:#fdf1e2;border:1px solid #ecc79c;border-radius:6px;padding:8px 10px">风险提示：导入仅入库呈现，<b>不触发告警、不推送消息</b>，也不影响实时接收；按「时间+设备+内容」哈希去重，同一份日志重复上传不会产生双份。导入前请确认日志来源可信；如需撤销，可用「数据重置」按时间段清除。</p>
+<p class="desc">流程：在 RouterOS 导出明文日志为 .txt → 选择文件 → 填写设备名称 → 点击「开始导入」→ 系统自动跳过文件头、归一化时间、拆分 topic 与级别，把日志与端口访问混入现有页面按时间显示。导出日志不含设备名，可自定义标注，留空默认为「未指定设备」。</p>
+<p class="desc" style="color:#8a541c;background:#fdf1e2;border:1px solid #ecc79c;border-radius:6px;padding:8px 10px">风险提示：导入仅入库呈现，<b>不触发告警、不推送消息</b>，也不影响实时接收；整份文件重复上传直接跳过，跨库按「时间+正文」归一化比对，重点端口按命中记录精确补差，重叠日志不会重复累加。导入前请确认日志来源可信；如需撤销，可用「数据重置」按时间段清除。</p>
 <div class="item lv-warn"><span class="lv">注意级</span><b>选择 RouterOS 日志文件</b>
 <div class="num" id="imp_name">尚未选择文件（支持 RouterOS 导出的 .txt，上限 20MB）</div>
-<div class="btns"><label class="file">选择 RouterOS 日志 .txt<input type="file" accept=".txt" id="imp_file" style="display:none" onchange="pickImport(this)"></label><button id="imp_btn" onclick="doImport()" disabled title="请先选择 RouterOS 日志文件">开始导入</button></div><div class="num" id="imp_result" style="margin-top:8px;margin-bottom:0"></div></div></div>
+<div class="btns"><label class="file">选择 RouterOS 日志 .txt<input type="file" accept=".txt" id="imp_file" style="display:none" onchange="pickImport(this)"></label><input id="imp_router" type="text" maxlength="32" placeholder="设备名称（留空默认：云路由）" title="导出日志无设备名，可自定义此处标注，留空默认云路由" style="padding:5px 8px;border:1px solid #e5e6eb;border-radius:6px;font-size:13px;width:220px"><button id="imp_btn" onclick="doImport()" disabled title="请先选择 RouterOS 日志文件">开始导入</button></div><div class="num" id="imp_result" style="margin-top:8px;margin-bottom:0"></div></div></div>
 </div>
 
 <div class="panel">
@@ -5230,7 +5931,7 @@ function renderAudit(d){
  else{
   wrap.innerHTML='<div class="audit-scroll"><table><colgroup><col style="width:168px"><col style="width:96px"><col style="width:120px"><col style="width:76px"><col></colgroup>'
    +'<thead><tr><th>时间</th><th>操作者</th><th>操作</th><th>结果</th><th>对象 · 详情</th></tr></thead><tbody>'
-   +rows.map(x=>'<tr><td title="'+esc(x.time)+'">'+esc(x.time)+'</td><td title="'+esc(x.user)+'">'+esc(x.user)
+   +rows.map(x=>'<tr class="row"><td title="'+esc(x.time)+'">'+esc(x.time)+'</td><td title="'+esc(x.user)+'">'+esc(x.user)
     +'</td><td title="'+esc(x.action)+'">'+esc(x.action)+'</td><td><span class="pill '+(x.result==='失败'?'fail':'ok')+'">'+esc(x.result)
     +'</span></td><td class="msg" title="'+esc((x.target||'')+(x.detail?' · '+x.detail:''))+'">'+esc((x.target||'')+(x.detail?' · '+x.detail:''))+'</td></tr>').join('')
    +'</tbody></table></div>';
@@ -5463,12 +6164,13 @@ function load(){
   document.getElementById('push_weekly').checked=sch.weekly!==false;
   document.getElementById('push_monthly').checked=sch.monthly!==false;
   renderBotChannels();
-  document.getElementById('bk_full').textContent='最近：'+(bk.last_time?bk.last_time.slice(5,16)+' · 每日自动':'尚未自动备份')+'；含 4 项资源 + 4 份配置，恢复前逐项快照';
+  document.getElementById('bk_full').textContent='最近：'+(bk.last_time?bk.last_time.slice(5,16)+' · 每日自动':'尚未自动备份')+'；含 5 项资源 + 4 份配置，恢复前逐项快照';
   document.getElementById('bk_db').textContent='alerts.db · '+db.db_mb+' MB';
   document.getElementById('bk_xdb').textContent='ip2region.xdb · 离线资源库';
   document.getElementById('bk_cache').textContent='iploc_cache.json · 归属地缓存';
+  document.getElementById('bk_cloud').textContent='cloud_ranges.json · 云商 IPv4 静态段库';
   document.getElementById('bk_users').textContent='users.db · '+db.users_mb+' KB（加盐哈希）';
-  document.getElementById('defpw').style.display=d.default_pw?'block':'none';
+  var elDefpw=document.getElementById('defpw');elDefpw.style.display=d.default_pw?'block':'none';
   document.getElementById('whoami').textContent='当前账号 '+d.whoami+'（'+(d.role==='root'?'root':'管理员')+'）';
   if(d.role==='root'){
    document.getElementById('resetbox').style.display='block';
@@ -5568,7 +6270,7 @@ function doImport(){if(!IMPORT_DATA)return;const p=pw();if(!p)return;
  document.getElementById('imp_btn').disabled=true;
  document.getElementById('imp_result').textContent='导入中…';
  api('/api/admin/import/logs',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({data:IMPORT_DATA,pass:p})}).then(({s,d})=>{
+  body:JSON.stringify({data:IMPORT_DATA,pass:p,router:document.getElementById('imp_router').value})}).then(({s,d})=>{
    document.getElementById('imp_result').textContent=s===200
     ?('完成：'+d.lines+' 行，入库 '+d.logs+' 条，重点端口 '+d.ports+' 条，跳过 '+d.skipped+' 条，重复 '+d.dup+' 条')
     :(d.error||'导入失败');
@@ -5602,6 +6304,60 @@ function setupTopScroll(){
   window.addEventListener('resize',sync);sync();
  });
 }
+// v2.2.1 后台图标快捷定位块：默认居中图标，悬停放大同行显名，点击定位对应板块
+(function(){
+ var ICONS=[
+  ['状态总览','<rect x="3" y="3" width="18" height="14" rx="2"/><path d="M8 21h8M12 17v4M7 11l3-3 2 2 4-4"/>'],
+  ['服务管理','<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><circle cx="7" cy="6.5" r=".8"/><circle cx="7" cy="17.5" r=".8"/><path d="M12 6.5h6M12 17.5h6"/>'],
+  ['状态复原','<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M9 12h6"/>'],
+  ['数据重置','<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>'],
+  ['配置管理','<path d="M4 7h3M11 7h9M4 12h9M17 12h3M4 17h6M14 17h6"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="12" cy="17" r="2"/>'],
+  ['模块后台入口','<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'],
+  ['数据库备份与恢复','<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'],
+  ['历史日志导入','<path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>'],
+  ['账号与密码','<circle cx="9" cy="8" r="3.5"/><path d="M3 20a6 6 0 0 1 12 0"/><rect x="15" y="13" width="6" height="7" rx="1.5"/><path d="M16.5 13v-2a1.5 1.5 0 0 1 3 0v2"/>'],
+  ['操作记录','<path d="M4 4h12v14H4z"/><path d="M7 8h5M7 11.5h3.5"/><path d="M14.5 14.5l5-5 2 2-5 5-2.5.5z"/>']
+ ];
+ var track=document.getElementById('qnTrack'),inner=document.getElementById('qnInner');
+ var qn=document.getElementById('quicknav'),aL=document.getElementById('qnArrowL'),aR=document.getElementById('qnArrowR');
+ if(!track||!inner||!qn)return;
+ var panels=document.querySelectorAll('#main > .panel, #main ~ .panel');
+ ICONS.forEach(function(it,i){
+  var el=document.createElement('div');el.className='qn-item';el.title=it[0];
+  el.innerHTML='<svg class="qn-ico" viewBox="0 0 24 24">'+it[1]+'</svg><span class="qn-name">'+it[0]+'</span>';
+  el.onclick=function(){
+   document.querySelectorAll('.qn-item').forEach(function(x){x.classList.remove('on')});
+   el.classList.add('on');
+   var t=panels[i];
+   if(t){t.scrollIntoView({behavior:'smooth',block:'start'});t.classList.remove('qn-flash');void t.offsetWidth;t.classList.add('qn-flash');}
+  };
+  el.addEventListener('mouseenter',function(){
+   if(!qn.classList.contains('has-scroll'))return;
+   setTimeout(function(){
+    var tr=track.getBoundingClientRect(),er=el.getBoundingClientRect();
+    if(er.right>tr.right-2)track.scrollBy({left:er.right-tr.right+8,behavior:'smooth'});
+    else if(er.left<tr.left+2)track.scrollBy({left:er.left-tr.left-8,behavior:'smooth'});
+   },190);
+  });
+  inner.appendChild(el);
+ });
+ function qnSync(){
+  var over=track.scrollWidth>track.clientWidth+2;
+  qn.classList.toggle('has-scroll',over);
+  aL.classList.toggle('show',over&&track.scrollLeft>2);
+  aR.classList.toggle('show',over&&track.scrollLeft<track.scrollWidth-track.clientWidth-2);
+ }
+ window.qnScroll=function(d){track.scrollBy({left:d*Math.max(240,track.clientWidth*.6),behavior:'smooth'})};
+ track.addEventListener('scroll',qnSync,{passive:true});
+ track.addEventListener('wheel',function(e){
+  if(Math.abs(e.deltaY)>Math.abs(e.deltaX)&&track.scrollWidth>track.clientWidth+2){
+   var before=track.scrollLeft;track.scrollLeft+=e.deltaY;
+   if(track.scrollLeft!==before)e.preventDefault();
+  }
+ },{passive:false});
+ window.addEventListener('resize',qnSync);
+ setTimeout(qnSync,60);
+})();
 setupTopScroll();
 </script></body></html>"""
 ADMIN_PAGE = ADMIN_PAGE.replace("__NAV_CSS__", NAV_CSS)
@@ -6108,19 +6864,9 @@ class HTTP(BaseHTTPRequestHandler):
                 rows = DB.execute(sql, args).fetchall()
             return self.reply(200, json.dumps([dict(r) for r in rows], ensure_ascii=False))
         if path == "/api/ports":
-            with DB_LOCK:
-                rows = DB.execute(
-                    "SELECT * FROM port_access ORDER BY id DESC LIMIT 1000").fetchall()
-            return self.reply(200, json.dumps([dict(r) for r in rows], ensure_ascii=False))
+            return self.reply(200, json.dumps(api_ports_rows(), ensure_ascii=False))
         if path == "/api/external":
-            with DB_LOCK:
-                rows = DB.execute(
-                    "SELECT external_ip, location, COUNT(*) cnt,"
-                    " GROUP_CONCAT(DISTINCT hit_port) ports,"
-                    " GROUP_CONCAT(DISTINCT router) routers, MAX(time) last_time"
-                    " FROM port_access WHERE external_ip<>'' GROUP BY external_ip"
-                    " ORDER BY cnt DESC, last_time DESC").fetchall()
-            return self.reply(200, json.dumps([dict(r) for r in rows], ensure_ascii=False))
+            return self.reply(200, json.dumps(api_external_rows(), ensure_ascii=False))
         if path == "/api/blocklist":
             q = parse_qs(u.query)
             try:
@@ -6131,7 +6877,7 @@ class HTTP(BaseHTTPRequestHandler):
             rows = blacklist(start, end)
             return self.reply(200, json.dumps(
                 [r for r in rows if r["cnt"] >= mn], ensure_ascii=False))
-        if path == "/api/blocklist/export":
+        if path in ("/api/blocklist/export", "/api/blocklist/preview"):
             q = parse_qs(u.query)
             try:
                 mn = max(1, int(q.get("min", [BLOCK_MIN_HITS])[0]))
@@ -6139,6 +6885,12 @@ class HTTP(BaseHTTPRequestHandler):
                 mn = BLOCK_MIN_HITS
             start, end = q.get("start", [""])[0], q.get("end", [""])[0]
             mode = "all" if q.get("mode", ["inc"])[0] == "all" else "inc"
+            fmt = q.get("fmt", ["plain"])[0]
+            if fmt not in ("plain", "cidr", "ros"):
+                fmt = "plain"
+            rosmode = q.get("rosmode", ["ip"])[0]
+            if rosmode not in ("ip", "range"):
+                rosmode = "ip"
             rows = blacklist(start, end)
             if mode == "inc":
                 # 增量：仅未排除且未导出的「待导出」项，导出后标记已导出
@@ -6148,16 +6900,25 @@ class HTTP(BaseHTTPRequestHandler):
                 # 全部：未排除的全部重导一遍（含已导出），不改标记
                 items = [r for r in rows
                          if r["cnt"] >= mn and r["status"] != "已排除"]
-            text = export_blacklist(items, mode)
+            text = build_export_text(items, fmt, rosmode)
+            if path == "/api/blocklist/preview":
+                lines = text.splitlines()
+                sample = "\n".join(lines[:6]) + ("\n... 共 %d 条" % len(lines) if len(lines) > 6 else "")
+                return self.reply(200, json.dumps(
+                    {"lines": len(lines), "sample": sample}, ensure_ascii=False))
+            if mode == "inc" and items:
+                export_blacklist(items, mode)
+            fname = ("Block_lists.rsc" if fmt == "ros" else
+                     ("cidr-blocklist.txt" if fmt == "cidr" else "ip-list.txt"))
             sess, _ = self.session()
             audit(sess["user"] if sess else "guest",
-                  "导出截获名单", "ip-list.txt",
-                  "%s · %d 条" % ("全部" if mode == "all" else "增量", len(items)))
+                  "导出截获名单", fname,
+                  "%s · %s · %d 条" % ("全部" if mode == "all" else "增量", fmt, len(items)))
             data = text.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Disposition",
-                             'attachment; filename="ip-list.txt"')
+                             'attachment; filename="%s"' % fname)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -6388,11 +7149,12 @@ class HTTP(BaseHTTPRequestHandler):
                     return self.reply(400, '{"error":"日志内容为空"}')
                 if len(text.encode("utf-8")) > 20 * 1024 * 1024:
                     return self.reply(400, '{"error":"文件过大（上限 20MB）"}')
-                stats = import_logs_text(text)
+                imp_router = norm_import_router(d.get("router"))
+                stats = import_logs_text(text, imp_router)
                 stats["token"] = admin_issue(sid)
                 audit(user, "导入历史日志", "logs",
-                      "解析 %d 行 / 入库 %d 条 / 跳过 %d 条 / 重复 %d 条 / 端口 %d 条" %
-                      (stats["lines"], stats["logs"], stats["skipped"],
+                      "设备 %s / 解析 %d 行 / 入库 %d 条 / 跳过 %d 条 / 重复 %d 条 / 端口 %d 条" %
+                      (imp_router, stats["lines"], stats["logs"], stats["skipped"],
                        stats["dup"], stats["ports"]))
                 return self.reply(200, json.dumps(stats, ensure_ascii=False))
 
@@ -6510,7 +7272,7 @@ class HTTP(BaseHTTPRequestHandler):
             if path == "/api/admin/public/save":
                 d = self.json_body()
                 if not check_login(user, str(d.get("pass", ""))):
-                    audit(user, "保存公版参数失败", "public_config.json", "密码校验失败")
+                    audit(user, "保存开源版本参数失败", "public_config.json", "密码校验失败")
                     return self.reply(403, '{"error":"root 密码不正确"}')
                 import shutil as _sh
                 try:
@@ -6567,7 +7329,7 @@ class HTTP(BaseHTTPRequestHandler):
                     save_branding(b)
                 except Exception as e:
                     return self.reply(400, json.dumps({"error": "参数校验失败：%s" % e}, ensure_ascii=False))
-                audit(user, "保存公版参数", "public_config.json",
+                audit(user, "保存开源版本参数", "public_config.json",
                       "TOP=%d 会话=%dh 空闲=%dm 去重=%ds 坐标=%s" %
                       (TOP_N, SESSION_TTL // 3600, ADMIN_TOKEN_TTL // 60, COOLDOWN,
                        "%s,%s" % (BRANDING.get("local_lon"), BRANDING.get("local_lat"))))
@@ -6578,7 +7340,7 @@ class HTTP(BaseHTTPRequestHandler):
                 if not check_login(user, str(d.get("pass", ""))):
                     return self.reply(403, '{"error":"root 密码不正确"}')
                 save_public(dict(DEFAULT_PUBLIC))
-                audit(user, "恢复公版默认参数", "public_config.json", "以出厂默认覆盖并热更新")
+                audit(user, "恢复开源版本默认参数", "public_config.json", "以出厂默认覆盖并热更新")
                 return self.reply(200, json.dumps({"ok": True, "msg": "已恢复默认",
                                                    "token": admin_issue(sid)}, ensure_ascii=False))
             if path == "/api/admin/cleanup/save":
@@ -6909,7 +7671,7 @@ def auto_backup_loop():
             audit("system", "每日自动备份失败", "full", str(e))
 
 
-# ===== 公版：本机公网出口 IP 自检（仅识别本机出口，不上传任何业务数据）=====
+# ===== 开源版本：本机公网出口 IP 自检（仅识别本机出口，不上传任何业务数据）=====
 DETECTED_PUBLIC_IP = ""
 PUBLIC_IP_SOURCES = (
     "https://api.ipify.org",
@@ -6983,7 +7745,7 @@ def main():
     threading.Thread(target=device_monitor_loop, daemon=True).start()
     threading.Thread(target=auto_backup_loop, daemon=True).start()
     threading.Thread(target=public_ip_autodetect_loop, daemon=True).start()
-    print("公版主服务已启动", flush=True)
+    print("开源版本主服务已启动", flush=True)
     print("  监听端口: syslog UDP %d | Web TCP %d" % (SYSLOG_PORT, HTTP_PORT), flush=True)
     print("  登录地址: http://127.0.0.1:%d   默认账号 root / root" % HTTP_PORT, flush=True)
     print("  当前配置: 重点端口 %d 个 | 监测设备 %d 台"

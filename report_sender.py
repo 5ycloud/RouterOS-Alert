@@ -68,6 +68,32 @@ def load_config(path):
             return {}
 
 
+LOG_FILE = os.path.join(BASE, "报告推送_运行日志.txt")
+
+
+def check_wecom_errcode(body):
+    """企业微信返回 HTTP 200 但 errcode≠0 时也必须判定为失败，不再静默吞错。"""
+    try:
+        j = json.loads(body or "")
+        code = j.get("errcode", 0)
+        if code not in (0, None, "0"):
+            return False, "errcode=%s errmsg=%s" % (code, j.get("errmsg", ""))
+    except Exception:
+        pass
+    return True, ""
+
+
+def append_run_log(line):
+    """显式写入运行日志，失败行带「推送失败」标记，便于后台与人工核查。"""
+    try:
+        from datetime import datetime
+        tag = "推送失败" if "失败：" in line else "推送完成"
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write("[%s] %s %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), tag, line))
+    except Exception as e:
+        print("写入运行日志失败：%s" % e)
+
+
 def post_json(url, payload, timeout=15):
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
@@ -96,7 +122,10 @@ def send_wecom_bot(cfg, summary, png_path):
     text = summary[:limit]
     msg = {"msgtype": "markdown", "markdown": {"content": text}}
     st, body = post_json(url, msg)
+    ok, err = check_wecom_errcode(body)
     out = "markdown:%s/%s" % (st, body[:120])
+    if not ok:
+        return "失败：企业微信摘要推送被拒（%s）" % err
 
     if (cfg.get("wecom_bot") or {}).get("send_image", True) and png_path and os.path.exists(png_path):
         with open(png_path, "rb") as f:
@@ -105,7 +134,10 @@ def send_wecom_bot(cfg, summary, png_path):
         md5 = hashlib.md5(raw).hexdigest()
         st2, body2 = post_json(url, {
             "msgtype": "image", "image": {"base64": b64, "md5": md5}})
+        ok2, err2 = check_wecom_errcode(body2)
         out += " | image:%s/%s" % (st2, body2[:120])
+        if not ok2:
+            out += " | 失败：企业微信图片推送被拒（%s；PNG %d 字节，超过 2MB 上限会被拒）" % (err2, len(raw))
     return out
 
 
@@ -206,11 +238,12 @@ def main():
         except Exception as e:
             res = "失败：%s" % e
             ok = False
-        if res.startswith("失败"):
+        if "失败：" in res:
             ok = False
         line = "[%s] %s" % (label, res)
         lines.append(line)
         print(line)
+        append_run_log(line)
     out = "\n".join(lines)
     status = ("通道未配置，已跳过" if "跳过（未配置" in out else
               ("成功" if ok else "失败"))

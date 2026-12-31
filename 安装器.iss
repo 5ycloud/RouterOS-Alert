@@ -1,6 +1,6 @@
 ; Inno Setup 6 script - Public Edition installer (relative to this .iss file)
 #define MyAppName "RouterOS Alert Public Edition"
-#define MyAppVersion "2026.12.25"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "Xinyue Technology"
 #define MyExeName "RouterOS-Alert-Public-Setup"
 

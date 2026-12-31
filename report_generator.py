@@ -177,12 +177,102 @@ def period_bounds(period, anchor_iso):
     return s.strftime(fmt), e.strftime(fmt)
 
 
+def range_text(meta, style="minute"):
+    """FUNC-54 统计区间展示口径：日报必须完整标出 00:00:00 ~ 23:59:59；
+    周报/月报维持各自原精度（PNG 到日、摘要到分钟），标题日期与统计逻辑均不变。"""
+    s, e = meta["start"], meta["end"]
+    if meta.get("period") == "daily":
+        return "%s ~ %s" % (s, e)
+    if style == "day":
+        return "%s ~ %s" % (s[:10], e[:10])
+    return "%s ~ %s" % (s[:16], e[:16])
+
+
 PERIOD_CN = {"daily": "日报", "weekly": "周报", "monthly": "月报"}
 
 
 # ---------------------------------------------------------------------
 # 只读数据库
 # ---------------------------------------------------------------------
+# XL-20：与 server.py 同源的告警破解 IP 解析（文本规则，不依赖告警等级）
+_ALERT_LOGIN_IP = re.compile(r"login failure\b.*?\bfrom\s+(\d+\.\d+\.\d+\.\d+)", re.I)
+_ALERT_PHASE1_IP = re.compile(r"(\d+\.\d+\.\d+\.\d+)\[\d+\]\s*<=>\s*(\d+\.\d+\.\d+\.\d+)\[\d+\]", re.I)
+_ALERT_LEAD_IP = re.compile(r"^(\d+\.\d+\.\d+\.\d+)\s+(?:phase1 negotiation failed|failed to get valid proposal)", re.I)
+_ALERT_ATTACK_HINT = re.compile(
+    r"login failure|phase1 negotiation failed|failed to get valid proposal|疑似暴力破解", re.I)
+
+
+def _own_public_ips():
+    try:
+        with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+            return set(json.load(f).get("OWN_PUBLIC_IPS") or [])
+    except Exception:
+        return set()
+
+
+def _watch_ports():
+    try:
+        with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+            return set(int(p) for p in (json.load(f).get("WATCH_PORTS") or []))
+    except Exception:
+        return set()
+
+
+# XL-24：与 server.py 同源的告警端口证据提取（直连开放服务，无证据留 0）
+_ALERT_PORT_PAIR = re.compile(
+    r"(\d+\.\d+\.\d+\.\d+)\[(\d+)\]\s*<=>\s*(\d+\.\d+\.\d+\.\d+)\[(\d+)\]", re.I)
+_ALERT_VIA_SERVICE = re.compile(r"\bvia\s+(api-ssl|api|ssh|telnet|winbox)\b", re.I)
+_ALERT_VIA_PORT = {"ssh": 22, "telnet": 23, "winbox": 8291,
+                   "api": 8728, "api-ssl": 8729}
+_ALERT_EXPLICIT_PORT = re.compile(
+    r"\[(\d+)\]|\b(?:dst[- ]?port|port)\s*[=: ]\s*(\d+)\b", re.I)
+
+
+def _alert_port_from_alert(msg, own, watch_ports):
+    """从告警正文提取有证据的命中端口；无可靠证据返回 0，绝不伪造。"""
+    s = msg or ""
+    svc = set(watch_ports) | set(_ALERT_VIA_PORT.values())
+    m = _ALERT_PORT_PAIR.search(s)
+    if m:
+        a, pa, b, pb = m.group(1), int(m.group(2)), m.group(3), int(m.group(4))
+        if a in own and b not in own:
+            return pa
+        if b in own and a not in own:
+            return pb
+        if pa in svc and pb not in svc:
+            return pa
+        if pb in svc and pa not in svc:
+            return pb
+        return 0
+    m = _ALERT_VIA_SERVICE.search(s)
+    if m:
+        return _ALERT_VIA_PORT.get(m.group(1).lower(), 0)
+    for g in _ALERT_EXPLICIT_PORT.finditer(s):
+        p = int(g.group(1) or g.group(2))
+        if p in svc:
+            return p
+    return 0
+
+
+def _attack_ip_from_alert(msg, own):
+    """提取告警中的公网攻击者 IP；不可解析 / 内网 / 自身公网返回空串。"""
+    s = msg or ""
+    if not _ALERT_ATTACK_HINT.search(s):
+        return ""
+    m = _ALERT_LOGIN_IP.search(s)
+    if m:
+        cand = m.group(1)
+    else:
+        m = _ALERT_PHASE1_IP.search(s)
+        if m:
+            a, b = m.group(1), m.group(2)
+            cand = a if (b in own and a not in own) else b
+        else:
+            m = _ALERT_LEAD_IP.match(s)
+            cand = m.group(1) if m else ""
+    return cand if (cand and iploc.is_public(cand) and cand not in own) else ""
+
+
 def read_db(start, end):
     uri = "file:%s?mode=ro" % DB_PATH.replace("\\", "/")
     con = sqlite3.connect(uri, uri=True)
@@ -194,12 +284,30 @@ def read_db(start, end):
         (start, end),
     ).fetchall()
     al = con.execute(
-        "SELECT time,level,sev,rule,status,need_ack,msg FROM alerts "
+        "SELECT time,router,level,sev,rule,status,need_ack,msg FROM alerts "
         "WHERE time>=? AND time<=? ORDER BY time",
         (start, end),
     ).fetchall()
     con.close()
-    return [dict(r) for r in pa], [dict(r) for r in al]
+    pa_list, al_list = [dict(r) for r in pa], [dict(r) for r in al]
+    # XL-20 / XL-24：报告与系统外部地址同源，合并告警解析出的破解 IP，
+    # 并按告警文本证据提取命中端口（无证据留 0，不改库）
+    own = _own_public_ips()
+    watch = _watch_ports()
+    for a in al_list:
+        ip = _attack_ip_from_alert(a.get("msg") or "", own)
+        if not ip:
+            continue
+        pa_list.append({
+            "time": a.get("time") or "", "router": a.get("router") or "",
+            "action": "", "proto": "", "src_ip": ip, "src_port": 0,
+            "dst_ip": "", "dst_port": 0, "external_ip": ip,
+            "location": iploc.lookup(ip) or "", "mac": "",
+            "hit_port": _alert_port_from_alert(a.get("msg") or "", own, watch),
+            "source": "alert",
+        })
+    pa_list.sort(key=lambda x: x.get("time") or "")
+    return pa_list, al_list
 
 
 # ---------------------------------------------------------------------
@@ -304,7 +412,8 @@ def aggregate(pa_rows, al_rows):
         _t = r.get("time", "") or ""
         if _t > country_last[cn]:
             country_last[cn] = _t
-        if c_en == "China":
+        is_cn = geodata.is_domestic(loc)
+        if is_cn:
             prov = geodata.province_name(loc) or UNKNOWN_LABEL
             china_prov_cnt[prov] += 1
             if _t > china_prov_last[prov]:
@@ -322,9 +431,9 @@ def aggregate(pa_rows, al_rows):
             "external_ip": ext, "internal": internal_addr(r),
             "location": loc, "hit_ports": set(), "cnt": 0,
             "last": "", "level": 2,
-            "region": "国内" if c_en == "China" else "国外",
+            "region": "国内" if is_cn else "国外",
             "country": cn,
-            "prov": (geodata.province_name(loc) or UNKNOWN_LABEL) if c_en == "China" else "",
+            "prov": (geodata.province_name(loc) or UNKNOWN_LABEL) if is_cn else "",
         })
         st["cnt"] += 1
         st["hit_ports"].add(str(r.get("hit_port", "")))
@@ -426,10 +535,23 @@ def esc(s):
     return html.escape(str(s if s is not None else ""))
 
 
-def bars_html(rows, level_key=True):
+def cap_bar_rows(rows, limit):
+    """柱状图 Top N 闸门（HTML/PNG 同源）：超限截断；若被截断部分含来源不详，保留一位以体现不丢信息。"""
+    if limit is None or len(rows) <= limit:
+        return rows, False
+    head = rows[:limit]
+    if any(r.get("unknown") for r in rows[limit:]):
+        unk = [r for r in rows if r.get("unknown")][-1]
+        head = head[:limit - 1] + [unk]
+    return head, True
+
+
+def bars_html(rows, level_key=True, limit=None):
     """频次柱状图：颜色按当期最高值比例分档；数字统一置于柱内最右侧，按等级指定字色、不加粗。"""
     if not rows:
         return '<div class="empty">本周期无数据</div>'
+    total = len(rows)
+    rows, truncated = cap_bar_rows(rows, limit)
     mx = max(r["value"] for r in rows) or 1
     out = []
     for r in rows:
@@ -451,6 +573,9 @@ def bars_html(rows, level_key=True):
             '<div class="bar-track"><div class="bar-fill" style="width:%s%%;min-width:44px;background:%s">%s</div></div>%s</div>'
             % (label_html, w, color, num, sub)
         )
+    if truncated:
+        out.append('<div style="color:#86909c;font-size:11px;margin-top:4px">'
+                   '显示前 %d / 共 %d 条</div>' % (limit, total))
     # 底部红字注释（报告保留在柱状图卡片内）：只要有来源不详条目就加
     if any(r.get("unknown") for r in rows):
         out.append('<div style="color:#f53f3f;font-size:11px;margin-top:4px">'
@@ -473,8 +598,11 @@ def render_html(meta, data):
         for k, v in cards
     )
 
-    # R1：日报全量；周报/月报国外、国内各只列前 10，避免清单过长
-    addr_limit = None if meta["period"] == "daily" else top_n()
+    # FUNC-58/UI-124：日报柱状图与国外/国内地址清单统一 Top 20 闸门（HTML+PNG 同源）；
+    # 周报/月报柱状图维持原全量、地址清单维持公开参数 top_n；不做图像压缩
+    daily = meta["period"] == "daily"
+    addr_limit = 20 if daily else top_n()
+    bar_limit = 20 if daily else None
 
     def addr_head(region, n):
         if addr_limit is not None and n > addr_limit:
@@ -492,7 +620,8 @@ def render_html(meta, data):
             '<div class="loc">%s</div></div>'
             % (a.get("color", "#FBE4CF"), esc(a["external_ip"]),
                esc(a["internal"]), esc(a["hit_ports"]),
-               a["cnt"], esc(a["last"]), esc(iploc.normalize_location_text(a["location"])))
+               a["cnt"], esc(a["last"]),
+               esc(iploc.gate_location_text(iploc.normalize_location_text(a["location"]), limit=58)))
             for a in shown
         )
 
@@ -554,8 +683,8 @@ h1{font-size:19px;font-weight:600;margin-bottom:4px}
         esc(title), esc(title),
         esc(meta["start"]), esc(meta["end"]), esc(meta["data_date"]),
         card_html,
-        bars_html(data["country"], True),
-        bars_html(data["china"], False),
+        bars_html(data["country"], True, bar_limit),
+        bars_html(data["china"], False, bar_limit),
         h_abroad, addr_abroad,
         h_domestic, addr_domestic,
         tail_note,
@@ -595,12 +724,15 @@ def render_png(meta, data, path):
     f_ip, f_meta = font(14, True), font(12)
     f_kl, f_kn = font(12), font(26, True)
 
-    # R1：日报全量；周报/月报各取前 10；画布高度按实际条目动态估算，根治固定高度越界黑块
-    addr_limit = None if meta["period"] == "daily" else top_n()
+    # FUNC-58/UI-124：日报柱状图与国外/国内地址清单统一 Top 20 闸门（HTML+PNG 同源，不做图像压缩）；
+    # 周报/月报柱状图维持前 6、地址清单维持公开参数 top_n；画布高度按实际条目动态估算
+    daily = meta["period"] == "daily"
+    addr_limit = 20 if daily else top_n()
+    bar_limit = 20 if daily else 6
     abroad = [a for a in data["addr"] if a.get("region") == "国外"]
     domestic = [a for a in data["addr"] if a.get("region") == "国内"]
-    shown_abroad = abroad if addr_limit is None else abroad[:addr_limit]
-    shown_domestic = domestic if addr_limit is None else domestic[:addr_limit]
+    shown_abroad = abroad[:addr_limit]
+    shown_domestic = domestic[:addr_limit]
     H = 1200 + 70 * (len(shown_abroad) + len(shown_domestic))
     img = Image.new("RGB", (W, H), "#ffffff")
     dr = ImageDraw.Draw(img)
@@ -616,12 +748,7 @@ def render_png(meta, data, path):
 
     def bar_rows(rows, limit=6):
         nonlocal y
-        # FUNC-15：来源不详已沉底；若条目超限被截断，仍保留一位以体现"不丢信息"
-        head = rows[:limit]
-        if len(rows) > limit and any(r.get("unknown") for r in rows[limit:]):
-            unk = [r for r in rows if r.get("unknown")][-1]
-            head = head[:limit - 1] + [unk]
-        rows = head
+        rows, _ = cap_bar_rows(rows, limit)   # 与 HTML bars_html 同源截断
         mx = max([r["value"] for r in rows] or [1])
         bar_x = 118
         bar_w = W - pad - bar_x - 52
@@ -675,7 +802,7 @@ def render_png(meta, data, path):
     # 标题
     dr.text((pad, y), "安全态势%s · %s" % (PERIOD_CN[meta["period"]], meta["data_date"]),
             fill=C_TEXT, font=f_title); y += 38
-    dr.text((pad, y), "统计区间 %s ~ %s" % (meta["start"][:10], meta["end"][:10]),
+    dr.text((pad, y), "统计区间 %s" % range_text(meta, "day"),
             fill=C_SUB, font=f_sub); y += 26
     dr.line([(pad, y), (W - pad, y)], fill=C_LINE, width=1); y += 14
 
@@ -693,13 +820,16 @@ def render_png(meta, data, path):
         dr.text((x + 12, y + 30), str(v), fill=C_TEXT, font=f_kn)
     y += 68 + 22
 
-    # 全球 / 国内来源
-    section("全球访问来源（国家/地区 · 频次）")
-    bar_rows(data["country"])
-    section("国内访问来源（省级 · 频次）")
-    bar_rows(data["china"])
+    # 全球 / 国内来源（日报各 Top 20；超限标注「显示前 20 / 共 N 条」）
+    def bar_right(rows):
+        return ("显示前 %d / 共 %d 条" % (bar_limit, len(rows))
+                if len(rows) > bar_limit else "")
+    section("全球访问来源（国家/地区 · 频次）", bar_right(data["country"]))
+    bar_rows(data["country"], bar_limit)
+    section("国内访问来源（省级 · 频次）", bar_right(data["china"]))
+    bar_rows(data["china"], bar_limit)
 
-    # 地址清单（日报全量；周报/月报显示前 10 / 共 N 条）
+    # 地址清单（日报各前 20；周报/月报各前 10，标题标注「显示前 N / 共 M 条」）
     def addr_title(label, rows):
         if addr_limit is not None and len(rows) > addr_limit:
             return "%s · 显示前 %d / 共 %d 条" % (label, addr_limit, len(rows))
@@ -735,7 +865,7 @@ def summary_text(meta, data):
     st = data["stats"]
     lines = [
         "**安全态势%s · %s**" % (PERIOD_CN[meta["period"]], meta["data_date"]),
-        "统计区间：%s ~ %s" % (meta["start"][:16], meta["end"][:16]),
+        "统计区间：%s" % range_text(meta, "minute"),
         "",
         "外部地址 %d ｜ 涉及国家/地区 %d ｜ 重点端口命中 %d ｜ 新增告警 %d ｜ 未确认 %d" %
         (st["external_ips"], st["countries"], st["port_hits"], st["alerts"], st["unconfirmed"]),

@@ -4,6 +4,7 @@
 用途：地图默认按国家中心打点；放大后若有城市坐标则细化到城市级。
 坐标均为大致位置（城市中心/国家几何中心），非精确定位，仅供态势展示。
 """
+import functools
 
 # 国家中心点（经度, 纬度）——与 world.json 的 name 字段一致
 COUNTRY = {
@@ -24,7 +25,9 @@ COUNTRY = {
     "South Africa": (24.0, -29.0), "Egypt": (30.8, 26.8), "Nigeria": (8.7, 9.1),
     "Kenya": (37.9, 0.2), "Saudi Arabia": (45.1, 23.9), "Israel": (35.0, 31.5),
     "United Arab Emirates": (54.4, 24.5), "Kazakhstan": (67.3, 48.0),
-    "Uzbekistan": (64.6, 41.4), "Taiwan": (121.0, 23.7), "Hong Kong": (114.2, 22.3),
+    # 合规口径：中国香港 / 中国澳门 / 中国台湾均属中国省级行政区，不列为独立国家中心点；
+    # 其精确坐标见下方 PROVINCE_CP（与 china.json 同源），国家归属统一为 China。
+    "Uzbekistan": (64.6, 41.4),
     "New Zealand": (174.8, -41.0), "Ireland": (-8.2, 53.4), "Denmark": (9.5, 56.3),
     "Hungary": (19.5, 47.2), "Bulgaria": (25.5, 42.7), "Serbia": (21.0, 44.0),
     "Croatia": (16.4, 45.1), "Slovakia": (19.7, 48.7), "Slovenia": (14.5, 46.1),
@@ -102,7 +105,12 @@ COUNTRY_ALIAS = {
     "新加坡": "Singapore", "sg": "Singapore", "马来西亚": "Malaysia", "my": "Malaysia",
     "印度尼西亚": "Indonesia", "id": "Indonesia", "菲律宾": "Philippines", "ph": "Philippines",
     "巴基斯坦": "Pakistan", "pk": "Pakistan", "乌克兰": "Ukraine", "ua": "Ukraine",
-    "波兰": "Poland", "pl": "Poland", "中国台湾": "Taiwan", "中国香港": "Hong Kong",
+    "波兰": "Poland", "pl": "Poland",
+    # 合规口径（红线）：港澳台一律归属 China，不作为独立国家解析或显示
+    "中国香港": "China", "中国澳门": "China", "中国台湾": "China",
+    "香港": "China", "澳门": "China", "台湾": "China",
+    "hong kong": "China", "hk": "China", "macao": "China", "macau": "China",
+    "mo": "China", "taiwan": "China", "tw": "China",
     "尼日利亚": "Nigeria", "ng": "Nigeria", "南非": "South Africa", "za": "South Africa",
     # === 全量补齐：COUNTRY 109 国的中文译名（2026-12-19 FUNC-06，举一反三，见开发行为准则第十节）===
     # 覆盖规则：COUNTRY 中每个国家的标准名都有对应中文译名，消除全球柱状图/报告的中英混排。
@@ -138,6 +146,8 @@ COUNTRY_ALIAS = {
 COUNTRY_CN = {}
 for _cn, _en in COUNTRY_ALIAS.items():
     COUNTRY_CN.setdefault(_en, _cn)
+# 合规口径：China 的唯一中文显示名恒为「中国」，港澳台不再产生独立国家译名
+COUNTRY_CN["China"] = "中国"
 COUNTRY_CN.update({
     'Aland': '奥兰群岛', 'Albania': '阿尔巴尼亚', 'American Samoa': '美属萨摩亚',
     'Andorra': '安道尔', 'Antigua and Barb.': '安提瓜和巴布达', 'Bahamas': '巴哈马',
@@ -232,6 +242,8 @@ ISO_COUNTRY = {
     'AE':'United Arab Emirates','GB':'United Kingdom','US':'United States','UY':'Uruguay',
     'UZ':'Uzbekistan','VU':'Vanuatu','VE':'Venezuela','VN':'Vietnam','EH':'W. Sahara',
     'YE':'Yemen','ZM':'Zambia','ZW':'Zimbabwe',
+    # 合规口径（红线）：HK / MO / TW 的 ISO 码一律归属 China，不派生独立国家名
+    'HK':'China','MO':'China','TW':'China',
     # 无 ISO 官方码的 2 个地图 feature，用占位键保证全集覆盖
     '-1':'N. Cyprus','-2':'Siachen Glacier',
 }
@@ -288,6 +300,7 @@ def _tokens(text):
     return re.split(r"\s+", (text or "").strip())
 
 
+@functools.lru_cache(maxsize=4096)
 def country_of(location, iso_hint=""):
     """从归属地文本解析出 world.json 使用的国家名。
 
@@ -328,6 +341,23 @@ def country_of(location, iso_hint=""):
         if t in COUNTRY_ALIAS:
             return COUNTRY_ALIAS[t]
     return ""
+
+
+# 合规口径（红线）唯一权威判定：国内 / 国外。
+# 末位 ISO 码优先（CN/HK/MO/TW -> 国内，其余有效 ISO -> 国外），
+# 避免把「Romania ... Hong Kong M247 ... RO」这类含境外ISP地名的国外 IP 误判为国内；
+# 无 ISO 或属中国 ISO 时，再按 country_of（港澳台别名已统一归并 China）与省级名判定。
+# server.py、report_generator.py 全链路统一调用本函数，禁止另立口径。
+@functools.lru_cache(maxsize=4096)
+def is_domestic(location, iso_hint=""):
+    code = (iso_hint or "").strip().upper()
+    if not code:
+        toks0 = _tokens(location)
+        if toks0 and len(toks0[-1]) == 2 and toks0[-1].isupper():
+            code = toks0[-1]
+    if code and code in ISO_COUNTRY:
+        return code in ("CN", "HK", "MO", "TW")
+    return country_of(location, iso_hint) == "China" or bool(province_name(location))
 
 
 def city_coord(location):
@@ -385,9 +415,12 @@ PROVINCE_CP = {
 
 # 省级别名/全称 -> china.json 规范简称。离线库返回全称时据此归一。
 PROVINCE_ALIAS = {
-    "香港特别行政区": "香港", "香港特区": "香港", "香港": "香港", "hong kong": "香港", "hk": "香港",
-    "澳门特别行政区": "澳门", "澳门特区": "澳门", "澳门": "澳门", "macao": "澳门", "macau": "澳门",
-    "台湾省": "台湾", "台湾": "台湾", "taiwan": "台湾",
+    "香港特别行政区": "香港", "香港特区": "香港", "中国香港": "香港", "香港": "香港",
+    "hong kong": "香港", "hongkong": "香港", "hk": "香港",
+    "澳门特别行政区": "澳门", "澳门特区": "澳门", "中国澳门": "澳门", "澳门": "澳门",
+    "macao": "澳门", "macau": "澳门", "mo": "澳门",
+    "台湾省": "台湾", "中国台湾": "台湾", "台湾": "台湾", "taiwan": "台湾", "tw": "台湾",
+    "中国 香港": "香港", "中国 澳门": "澳门", "中国 台湾": "台湾",
     "内蒙古自治区": "内蒙古", "内蒙古": "内蒙古",
     "广西壮族自治区": "广西", "广西": "广西",
     "西藏自治区": "西藏", "西藏": "西藏",
@@ -401,9 +434,16 @@ for _p in PROVINCE_CP:
 
 
 def province_name(location):
-    """从归属地文本解析省级规范简称（如『中国 香港特别行政区 优刻得信息 CN』-> 香港）。
-    只取中国境内的省级，非中国返回空串。"""
+    """从归属地文本解析省级规范简称（如『中国 香港特别行政区 优刻得信息 CN』-> 香港、
+    『Hong Kong Kowloon ... HK』-> 香港）。只取中国境内省级，非中国返回空串。
+    先试相邻两词组合（覆盖 Hong Kong / 中国 香港），再逐词。"""
     toks = _tokens(location)
+    for i in range(len(toks) - 1):
+        combo = (toks[i] + " " + toks[i + 1]).strip()
+        if combo in PROVINCE_ALIAS:
+            return PROVINCE_ALIAS[combo]
+        if combo.lower() in PROVINCE_ALIAS:
+            return PROVINCE_ALIAS[combo.lower()]
     for t in toks:
         key = t.strip()
         if key in PROVINCE_ALIAS:

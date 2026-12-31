@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""公版一键打包（仅标准库）：产出绿色版 zip，并在检测到 Inno Setup 时编译 exe。"""
+"""开源版本一键打包（仅标准库）：产出绿色版 zip，并在检测到 Inno Setup 时编译 exe。"""
 import os
 import re
 import sys
@@ -16,7 +16,7 @@ def version_tag():
             ["git", "describe", "--tags", "--abbrev=0"], cwd=BASE,
             text=True, stderr=subprocess.DEVNULL).strip()
     except Exception:
-        return "20261225"
+        return "V2.0.0"
 
 
 ZIP_NAME = "routeros-alert-public_%s.zip" % version_tag()
@@ -25,7 +25,7 @@ PREFIX = "RouterOS-Alert-Public/"
 
 EXCLUDE_DIRS = {".git", "backups", "dist", "__pycache__", "_pub_test", "_wiz_test"}
 EXCLUDE_FILES = {".gitignore", "iploc_enhance.json", "安装器.iss",
-                 "一键打包.bat", "package_public.py"}
+                 "一键打包.bat", "package_public.py", "公版交付说明.md"}
 
 
 def excluded(rel):
