@@ -6,11 +6,13 @@
 [![License](https://img.shields.io/badge/license-MIT-4c6ef5?style=flat-square)](LICENSE)
 [![Database](https://img.shields.io/badge/database-SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)](#二配置文件单一数据源禁止双写)
 
-![攻击态势地图](docs/preview/01-态势地图.gif)
+把 RouterOS 防火墙安全日志从"平时纯靠人逐行读"变成"另一双网络安全防护之眼"：目的**让网络安全隐患看得见、看得清、定位清**，简化 IT 运维、提升网络安全防护处置效率。
 
 > **一句话定位**：基于 RouterOS 日志监控、实时网络攻防态势动态分析与自动预告警拦截决策系统。
 
-把 RouterOS 防火墙安全日志从"平时纯靠人逐行读"变成"另一双网络安全防护之眼"：目的**让网络安全隐患看得见、看得清、定位清**，简化 IT 运维、提升网络安全防护处置效率。
+![攻击态势地图](docs/preview/01-态势地图.gif)
+
+
 
 ## 功能概览
 
@@ -27,13 +29,13 @@
 ## 目录
 
 - [版本适用性](#版本适用性)
-- [零、环境依赖（部署前最高优先级）](#零环境依赖部署前最高优先级)
-- [一、一键快速安装部署](#一一键快速安装部署bat一键部署无需敲命令)
-- [二、配置文件单一数据源（禁止双写）](#二配置文件单一数据源禁止双写)
-- [三、RouterOS 侧接入](#三routeros-侧接入)
-- [四、安全声明](#四安全声明)
-- [五、目录速览](#五目录速览)
-- [六、许可](#六许可)
+- [一、环境依赖（部署前最高优先级）](#零环境依赖部署前最高优先级)
+- [二、一键快速安装部署](#一一键快速安装部署bat一键部署无需敲命令)
+- [三、配置文件单一数据源（禁止双写）](#二配置文件单一数据源禁止双写)
+- [四、RouterOS 侧接入](#三routeros-侧接入)
+- [五、安全声明](#四安全声明)
+- [六、目录速览](#五目录速览)
+- [七、许可](#六许可)
 
 ---
 
@@ -50,7 +52,7 @@
 
 ---
 
-## 零环境依赖（部署前最高优先级）
+## 一、环境依赖（部署前最高优先级）
 
 | 依赖 | 要求 | 验证命令 |
 | --- | --- | --- |
@@ -70,7 +72,7 @@ python -m pip install -r requirements.txt
 
 ---
 
-## 一、一键快速安装部署（BAT 一键部署，无需敲命令）
+## 二、一键快速安装部署（BAT 一键部署，无需敲命令）
 
 1. 把本目录复制到目标机器任意位置。
 2. 双击 **`首次安装配置.bat`**：**零交互**环境自检，显示部署目录、默认端口、端口占用、默认账号与 5 条前置条件；自检通过后**直接启动主服务**，浏览器打开 `http://127.0.0.1:18080`，默认账号 `root / root`（首次登录后请自行改密）。不询问、不写任何配置。服务停止后如需重启，再双击 `启动主服务.bat`。
@@ -84,7 +86,7 @@ python -m pip install -r requirements.txt
 
 ---
 
-## 二、配置文件单一数据源（禁止双写）
+## 三、配置文件单一数据源（禁止双写）
 
 | 文件 | 负责内容 | 修改入口 |
 | --- | --- | --- |
@@ -98,7 +100,7 @@ python -m pip install -r requirements.txt
 
 ---
 
-## 三、RouterOS 侧接入
+## 四、RouterOS 侧接入
 
 在 RouterOS 上执行 `routeros-setup.rsc` 配置 syslog 转发到本机 UDP 514（或 `config.json` 设定的端口），并把日志 topic 设为 `info / warning / error / critical / account / firewall`。
 
@@ -106,7 +108,7 @@ python -m pip install -r requirements.txt
 
 ---
 
-## 四、安全声明
+## 五、安全声明
 
 - **零预置凭证**：`config.json`、`report_push_config.json` 中所有 Webhook / 密钥字段均为空，不预置任何企业微信 key 等推送凭证。
 - **不携带业务数据**：不携带任何数据库文件，不携带真实运行期的归属地增强缓存（`iploc_enhance.json` 为空 `{}` 且不入库）。
@@ -115,7 +117,7 @@ python -m pip install -r requirements.txt
 
 ---
 
-## 五、目录速览
+## 六、目录速览
 
 ```text
 首次安装配置.bat / 启动主服务.bat / 停止主服务.bat   安装自检与主服务启停
@@ -134,6 +136,6 @@ LICENSE / THIRD_PARTY_NOTICES.md / requirements.txt   许可与依赖
 
 ---
 
-## 六、许可
+## 七、许可
 
 本项目自有部分适用 `LICENSE`（保留版权，允许部署与二次开发）；第三方组件见 `THIRD_PARTY_NOTICES.md`。
